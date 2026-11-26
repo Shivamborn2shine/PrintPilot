@@ -1,0 +1,1 @@
+import{j as i,aI as r}from"./index-BBz-7vk5.js";const s=({tier:e,size:n=16})=>!e||e==="unverified"?null:i.jsx("span",{style:{display:"inline-flex",alignItems:"center",marginLeft:"4px",verticalAlign:"middle"},children:i.jsx(r,{size:n,color:"#059669"})});export{s as V};

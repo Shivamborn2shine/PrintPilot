@@ -1,0 +1,1 @@
+import{t as e}from"./tsplGenerator-C_kkk1eb.js";var t={tspl:e,zpl:()=>{throw Error(`ZPL (Zebra Programming Language) is not yet implemented in this phase.`)},epl:()=>{throw Error(`EPL (Eltron Programming Language) is not yet implemented in this phase.`)}};function n(e){let n=t[e];if(!n)throw Error(`Printer language '${e}' is not recognized.`);return n}export{n as getGenerator};

@@ -1,0 +1,152 @@
+<!doctype html>
+<html lang="en" style="background-color: #FFFFFF; color-scheme: light;" data-bs-theme="light">
+
+<head>
+<script>
+(function() {
+  window.__PRINTAWAY_KIOSK_HOST__ = true;
+
+  // If opened at root "/" without a store slug, automatically route to the active PrintAway station slug (or /local-station)
+  if (window.location.pathname === '/' || window.location.pathname === '/index.html') {
+    window.history.replaceState({}, '', '/local-station' + window.location.search);
+  }
+
+  // Redirect all vendor.svindo.com API calls to PrintAway's local/tunnel C# server
+  const LOCAL_ORIGIN = window.location.origin;
+  const origFetch = window.fetch;
+  window.fetch = function(input, init) {
+    let url = typeof input === 'string' ? input : (input && input.url ? input.url : '');
+    if (url.includes('vendor.svindo.com')) {
+      url = url.replace(/https?:\/\/vendor\.svindo\.com/, LOCAL_ORIGIN);
+      input = typeof input === 'string' ? url : new Request(url, input);
+    }
+    return origFetch.call(this, input, init);
+  };
+
+  const origOpen = XMLHttpRequest.prototype.open;
+  XMLHttpRequest.prototype.open = function(method, url, ...rest) {
+    if (typeof url === 'string' && url.includes('vendor.svindo.com')) {
+      url = url.replace(/https?:\/\/vendor\.svindo\.com/, LOCAL_ORIGIN);
+    }
+    return origOpen.call(this, method, url, ...rest);
+  };
+
+  // Floating PrintAway Station Control Bar
+  window.addEventListener('DOMContentLoaded', () => {
+    const bar = document.createElement('div');
+    bar.style.cssText = 'position:fixed;bottom:14px;left:14px;z-index:99999;background:linear-gradient(135deg,#0f172a,#1e293b);color:#fff;padding:10px 14px;border-radius:12px;box-shadow:0 10px 25px rgba(0,0,0,0.35);font-family:system-ui,sans-serif;font-size:12px;display:flex;align-items:center;gap:10px;border:1px solid rgba(56,189,248,0.4);flex-wrap:wrap;';
+    bar.innerHTML = `
+      <span style="display:inline-block;width:8px;height:8px;border-radius:50%;background:#22c55e;box-shadow:0 0 8px #22c55e;"></span>
+      <div>
+        <div style="font-weight:800;color:#38bdf8;">PrintAway Smart Print ATM Engine</div>
+        <div style="opacity:0.8;font-size:11px;">Auto-Print Online Orders • C# Spooler Connected</div>
+      </div>
+      <button id="pa-push-order-btn" style="background:#0284c7;color:#fff;border:none;padding:6px 10px;border-radius:8px;font-weight:700;cursor:pointer;font-size:11px;">
+        ⚡ Instant Auto-Print Test Order
+      </button>
+      <a href="/admin#/orders" target="_blank" style="color:#a5f3fc;text-decoration:underline;font-weight:700;font-size:11px;">
+        Open Desktop Cockpit (/admin) ↗
+      </a>
+      <a href="/classic" style="color:#94a3b8;text-decoration:none;font-size:11px;">
+        Classic UI
+      </a>
+    `;
+    document.body.appendChild(bar);
+
+    document.getElementById('pa-push-order-btn').addEventListener('click', async () => {
+      const btn = document.getElementById('pa-push-order-btn');
+      btn.textContent = 'Dispatching to C# Spooler...';
+      try {
+        const res = await fetch('/api/bridge/push-kiosk-order', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            customer_name: 'PrintAway Kiosk Customer',
+            total_pages: 4,
+            copies: 1,
+            color_mode: 'bw',
+            sides: 'double',
+            paper_size: 'A4',
+            payment_mode: 'online',
+            total_amount: '6.00',
+            file_name: 'PrintAway_AutoPrint_4p.pdf'
+          })
+        });
+        const data = await res.json();
+        btn.textContent = '✅ Auto-Printing Token #' + data.token_number + '!';
+        setTimeout(() => { btn.textContent = '⚡ Instant Auto-Print Test Order'; }, 3500);
+      } catch (e) {
+        btn.textContent = '❌ Error';
+      }
+    });
+  });
+})();
+</script>
+
+  <meta charset="UTF-8" />
+  <link rel="icon" type="image/png" sizes="48x48" href="/favicon-48x48.png" />
+  <link rel="icon" type="image/png" sizes="96x96" href="/favicon-96x96.png" />
+  <link rel="icon" type="image/svg+xml" href="/vite.svg" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=5.0" />
+  <title>PrintAway — Smart Print ATM & Self-Service Xerox Kiosk</title>
+  <meta name="description" content="Autonomous Print Machine (APM) - instant Xerox and document printing with live tracking by PrintAway." />
+
+  <!-- Share previews (WhatsApp, Facebook, X). Crawlers don't run JS, so these must stay in index.html. -->
+  <meta property="og:type" content="website" />
+  <meta property="og:site_name" content="PrintAway APM" />
+  <meta property="og:title" content="PrintAway APM - Instant Print Kiosk" />
+  <meta property="og:description" content="Autonomous Print Machine (APM) - instant Xerox and document printing with live tracking by PrintAway." />
+  <meta property="og:image" content="https://print.svindo.com/assets/icon-512.png?v=3" />
+  <meta property="og:image:width" content="512" />
+  <meta property="og:image:height" content="512" />
+  <meta name="twitter:card" content="summary" />
+  <meta name="twitter:title" content="PrintAway APM - Instant Print Kiosk" />
+  <meta name="twitter:image" content="https://print.svindo.com/assets/icon-512.png?v=3" />
+
+  <!-- Web App Manifest & PWA Configuration -->
+  <link rel="manifest" href="/manifest.json?v=4" />
+  <meta name="theme-color" content="#FFFFFF" />
+  <meta name="color-scheme" content="light only" />
+  <meta name="supported-color-schemes" content="light" />
+  <meta name="mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="default" />
+  <meta name="apple-mobile-web-app-title" content="PrintAway APM" />
+  <link rel="apple-touch-icon" href="/apple-touch-icon.png?v=3" />
+  <script type="module" crossorigin src="/assets/index-BBz-7vk5.js"></script>
+  <link rel="stylesheet" crossorigin href="/assets/index-CgBIZZ3Z.css">
+</head>
+
+<body style="background-color: #FFFFFF; color-scheme: light;">
+  <div id="root" style="background-color: #FFFFFF; min-height: 100vh;"></div>
+  <!-- Payment (Cashfree) + reCAPTCHA: no longer block the first paint.
+       Print ATM ad landing (/svindo-atm, /atm, /svindoatm) loads them 4s after the page is ready;
+       every other page loads them straight away (payment code already waits for window.Cashfree). -->
+  <script>
+    (function () {
+      var urls = [
+        "https://sdk.cashfree.com/js/v3/cashfree.js",
+        "https://www.google.com/recaptcha/enterprise.js?render=6LcOBSwsAAAAAGEwDGMTCi-mJRsS5M3V1Ji5s3ZM"
+      ];
+      function loadAll() {
+        if (window.__svThirdPartyLoaded) return;
+        window.__svThirdPartyLoaded = true;
+        urls.forEach(function (u) {
+          var s = document.createElement("script");
+          s.src = u;
+          s.async = false;
+          document.body.appendChild(s);
+        });
+      }
+      window.__svLoadThirdParty = loadAll;
+      var landing = /^\/(svindo-atm|atm|svindoatm)\/?$/i.test(location.pathname);
+      if (!landing) { loadAll(); return; }
+      var later = function () { setTimeout(loadAll, 4000); };
+      if (document.readyState === "complete") later();
+      else window.addEventListener("load", later, { once: true });
+    })();
+  </script>
+<script type="module" src="https://static.cloudflareinsights.com/beacon.min.js/vce701823e78c4301a35b7e07294d87301792088814092" integrity="sha512-UKNk8GbxkABxKcXYuLkO16EleLGUkcvJWtpSNmExE0Too3ZaFAxTscNWEc1OdAv5/BikHawapSCaiD2XCmp+Bw==" data-cf-beacon='{"version":"2024.11.0","token":"36a7a46046934a5b983231c477a832db","r":1,"spa":2}' crossorigin="anonymous"></script>
+</body>
+
+</html>

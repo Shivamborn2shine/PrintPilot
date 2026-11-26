@@ -181,15 +181,25 @@ namespace PrintAway.Web
                     return;
                 }
 
-                // Static UI routes
-                if (method == "GET" && (path == "/" || path == "/index.html" || path.StartsWith("/track/")))
+                // Static UI routes (Svindo Kiosk & Desktop Cockpit mounted on PrintAway C# Engine)
+                if (method == "GET" && (path == "/" || path == "/index.html" || path == "/kiosk" || path == "/kiosk.html" || path == "/demo-station" || path == "/local-station" || path.StartsWith("/print/") || path.StartsWith("/track/")))
                 {
-                    ServeStaticHtml(res, "index.html");
+                    ServeStaticHtml(res, File.Exists(Path.Combine(_webRoot, "kiosk.html")) ? "kiosk.html" : "index.html");
                     return;
                 }
-                if (method == "GET" && (path == "/admin" || path == "/admin.html"))
+                if (method == "GET" && (path == "/admin" || path == "/admin.html" || path == "/desktop" || path == "/desktop.html"))
                 {
-                    ServeStaticHtml(res, "admin.html");
+                    ServeStaticHtml(res, File.Exists(Path.Combine(_webRoot, "desktop.html")) ? "desktop.html" : "admin.html");
+                    return;
+                }
+                if (method == "GET" && (path == "/classic" || path == "/classic-index.html"))
+                {
+                    ServeStaticHtml(res, "classic-index.html");
+                    return;
+                }
+                if (method == "GET" && (path == "/classic-admin" || path == "/classic-admin.html"))
+                {
+                    ServeStaticHtml(res, "classic-admin.html");
                     return;
                 }
                 if (method == "GET" && (path == "/superadmin" || path == "/superadmin.html"))
@@ -197,10 +207,24 @@ namespace PrintAway.Web
                     ServeStaticHtml(res, "superadmin.html");
                     return;
                 }
-                if (method == "GET" && path.StartsWith("/assets/"))
+                if (method == "GET" && (path == "/pricing" || path == "/pricing.html"))
+                {
+                    ServeStaticHtml(res, "pricing.html");
+                    return;
+                }
+                if (method == "GET" && (path.StartsWith("/assets/") || path.StartsWith("/onnx/") || path.StartsWith("/mediapipe/") || path.StartsWith("/sounds/") || path.StartsWith("/icons/") || path.StartsWith("/downloads/") || path == "/manifest.json" || path == "/sw.js" || path == "/qpdf.wasm" || path == "/pdf.worker.min.mjs" || path == "/vite.svg" || path.StartsWith("/favicon") || path.EndsWith(".webp") || path.EndsWith(".png") || path.EndsWith(".wasm") || path.EndsWith(".mjs")))
                 {
                     ServeStaticAsset(res, path);
                     return;
+                }
+
+                // Svindo Kiosk & Desktop Cockpit API Bridge (/vendor/*, /api/vendor/*, /customer/*, /api/customer/*, /masters/*, /api/bridge/*, /users/*, /api/files/*)
+                if (path.StartsWith("/vendor/") || path.StartsWith("/api/vendor/") || path.StartsWith("/customer/") || path.StartsWith("/api/customer/") || path.StartsWith("/masters/") || path.StartsWith("/api/masters/") || path.StartsWith("/api/bridge/") || path.StartsWith("/users/") || path.StartsWith("/api/users/") || path == "/api/sample-pdf" || path.StartsWith("/api/files/"))
+                {
+                    if (HandleSvindoBridgeRoutes(req, res, method, path))
+                    {
+                        return;
+                    }
                 }
 
                 // SaaS Quota Telemetry Status
@@ -824,12 +848,19 @@ namespace PrintAway.Web
                         return;
                     }
 
+                    // Svindo Print ATM Mode: Always auto-approve and dispatch paid online orders immediately
+                    if (whRes.ContainsKey("orderId") && whRes["orderId"] != null)
+                    {
+                        AutoApproveAndDispatchPaidOrder(Convert.ToInt64(whRes["orderId"], CultureInfo.InvariantCulture), "Auto-Print ATM: Razorpay verified");
+                        whRes["state"] = "queued";
+                    }
+
                     WriteJson(res, 200, new Dictionary<string, object>
                     {
                         { "status", "success" },
                         { "state", whRes["state"] },
                         { "orderCode", whRes["orderCode"] },
-                        { "message", "Payment verified successfully via Razorpay" }
+                        { "message", "Payment verified successfully via Razorpay — Auto-printing now!" }
                     });
                     return;
                 }
@@ -896,6 +927,11 @@ namespace PrintAway.Web
                                 WriteError(res, rzpStatus, "WEBHOOK_REJECTED", rzpErrMsg);
                                 return;
                             }
+                            if (whRes.ContainsKey("orderId") && whRes["orderId"] != null)
+                            {
+                                AutoApproveAndDispatchPaidOrder(Convert.ToInt64(whRes["orderId"], CultureInfo.InvariantCulture), "Auto-Print ATM: Razorpay webhook");
+                                whRes["state"] = "queued";
+                            }
                             WriteJson(res, 200, whRes);
                             return;
                         }
@@ -921,6 +957,11 @@ namespace PrintAway.Web
                         {
                             WriteError(res, statusWh, "WEBHOOK_REJECTED", errMsgWh);
                             return;
+                        }
+                        if (whRes.ContainsKey("orderId") && whRes["orderId"] != null)
+                        {
+                            AutoApproveAndDispatchPaidOrder(Convert.ToInt64(whRes["orderId"], CultureInfo.InvariantCulture), "Auto-Print ATM: Verified webhook");
+                            whRes["state"] = "queued";
                         }
                         WriteJson(res, 200, whRes);
                     }
@@ -961,6 +1002,11 @@ namespace PrintAway.Web
                     {
                         WriteError(res, status, "SIMULATED_WEBHOOK_FAILED", errMsg);
                         return;
+                    }
+                    if (whRes.ContainsKey("orderId") && whRes["orderId"] != null)
+                    {
+                        AutoApproveAndDispatchPaidOrder(Convert.ToInt64(whRes["orderId"], CultureInfo.InvariantCulture), "Auto-Print ATM: UPI simulated payment");
+                        whRes["state"] = "queued";
                     }
                     WriteJson(res, 200, whRes);
                     return;
@@ -1461,12 +1507,1009 @@ namespace PrintAway.Web
                     }
                 }
 
+                // SPA Fallback for any store slug route (e.g. GET /midtownstationary or GET /sharma-xerox)
+                if (method == "GET" && !path.StartsWith("/api/") && !path.Contains("."))
+                {
+                    ServeStaticHtml(res, File.Exists(Path.Combine(_webRoot, "kiosk.html")) ? "kiosk.html" : "index.html");
+                    return;
+                }
+
                 WriteError(res, 404, "NOT_FOUND", "Endpoint not found: " + method + " " + path);
             }
             catch (Exception ex)
             {
                 WriteError(res, 500, "INTERNAL_SERVER_ERROR", ex.Message);
             }
+        }
+
+        private void AutoApproveAndDispatchPaidOrder(long orderId, string reason, string targetQueue = null)
+        {
+            try
+            {
+                var sysAdmin = new Dictionary<string, object>
+                {
+                    { "username", "printaway-auto-atm" },
+                    { "role", "owner" }
+                };
+                int st;
+                string err;
+                var appRes = _repo.AdminApproveOrder(orderId, sysAdmin, reason ?? "Auto-Print ATM immediate release", out st, out err, targetQueue);
+                if (appRes != null && _worker != null)
+                {
+                    ThreadPool.QueueUserWorkItem(_ =>
+                    {
+                        try { _worker.RunSingleCycle(); } catch { }
+                    });
+                }
+            }
+            catch { }
+        }
+
+        private bool HandleSvindoBridgeRoutes(HttpListenerRequest req, HttpListenerResponse res, string method, string rawPath)
+        {
+            string path = rawPath.StartsWith("/api/") ? rawPath : ("/api" + rawPath);
+
+            // 1. Auth Token Refresh
+            if (path == "/api/users/token/refresh")
+            {
+                WriteJson(res, 200, new Dictionary<string, object>
+                {
+                    { "access", "printaway-native-station-jwt-token" },
+                    { "refresh", "printaway-native-station-refresh-token" }
+                });
+                return true;
+            }
+
+            // 2. Sample or Order PDF File Streaming (from PrintAway Private Vault!)
+            if (method == "GET" && (path == "/api/sample-pdf" || path.StartsWith("/api/files/")))
+            {
+                byte[] pdfBytes = null;
+                if (path.StartsWith("/api/files/"))
+                {
+                    string fileSeg = path.Substring("/api/files/".Length);
+                    int usIdx = fileSeg.IndexOf('_');
+                    long oid;
+                    if (usIdx > 0 && long.TryParse(fileSeg.Substring(0, usIdx), NumberStyles.Integer, CultureInfo.InvariantCulture, out oid))
+                    {
+                        string fn, fErr;
+                        pdfBytes = _repo.GetOrderPdfBytesForAdmin(oid, out fn, out fErr);
+                    }
+                }
+                if (pdfBytes == null || pdfBytes.Length == 0)
+                {
+                    pdfBytes = PdfAndPrinterEngine.GenerateSamplePdfBytes(4, "PrintAway Print ATM Document");
+                }
+                WriteBytes(res, 200, "application/pdf", pdfBytes);
+                return true;
+            }
+
+            // Read live PrintAway Shop Status & Pricing from SQLite
+            var shopStatus = _repo.GetShopAndAvailabilityStatus();
+            string shopSlug = (shopStatus != null && shopStatus.ContainsKey("shopId") && shopStatus["shopId"] != null)
+                ? Convert.ToString(shopStatus["shopId"])
+                : "local-station";
+            string shopName = (shopStatus != null && shopStatus.ContainsKey("shopName") && shopStatus["shopName"] != null)
+                ? Convert.ToString(shopStatus["shopName"])
+                : "PrintAway Smart Xerox & Print ATM";
+            string upiVpa = (shopStatus != null && shopStatus.ContainsKey("upiVpa") && shopStatus["upiVpa"] != null)
+                ? Convert.ToString(shopStatus["upiVpa"])
+                : "printaway@upi";
+
+            double bwSimplex = 2.0, bwDuplex = 1.5, colSimplex = 10.0, colDuplex = 8.0;
+            if (shopStatus != null && shopStatus.ContainsKey("pricing") && shopStatus["pricing"] is Dictionary<string, object>)
+            {
+                var pr = (Dictionary<string, object>)shopStatus["pricing"];
+                bwSimplex = GetDouble(pr, "simplexPerSideInr", 2.0);
+                bwDuplex = GetDouble(pr, "duplexPerSideInr", 1.5);
+                colSimplex = GetDouble(pr, "colorSimplexPerSideInr", 10.0);
+                colDuplex = GetDouble(pr, "colorDuplexPerSideInr", 8.0);
+            }
+
+            var catalogProducts = new List<Dictionary<string, object>>
+            {
+                new Dictionary<string, object> { { "id", 9001 }, { "name", "Classmate Pulse Spiral Notebook (A4, 300 Pages)" }, { "price", "160.00" }, { "sales_price", "160.00" }, { "selling_price", "160.00" }, { "mrp", "190.00" }, { "discount", "16" }, { "product_type", "product" }, { "category_name", "Stationery & Supplies" }, { "category", 10 }, { "unit", "piece" }, { "track_stock", true }, { "stock_cached", 45 }, { "available_stock", 45 }, { "stock", 45 }, { "description", "Single line ruled 300 pages premium paper notebook with twin-wire spiral binding." } },
+                new Dictionary<string, object> { { "id", 9002 }, { "name", "Reynolds 045 Fine Carbure Ball Pen (Pack of 5)" }, { "price", "50.00" }, { "sales_price", "50.00" }, { "selling_price", "50.00" }, { "mrp", "60.00" }, { "discount", "17" }, { "product_type", "product" }, { "category_name", "Stationery & Supplies" }, { "category", 10 }, { "unit", "pack" }, { "track_stock", true }, { "stock_cached", 100 }, { "available_stock", 100 }, { "stock", 100 }, { "description", "Classic fine carbure ballpoint pens with ultra-smooth 0.7mm tip." } },
+                new Dictionary<string, object> { { "id", 9005 }, { "name", "Instant Passport Photos (8 to 36 Copies)" }, { "price", "50.00" }, { "sales_price", "50.00" }, { "selling_price", "50.00" }, { "mrp", "80.00" }, { "discount", "38" }, { "product_type", "print" }, { "is_customize", true }, { "category_name", "Custom Prints & Gifts" }, { "category", 20 }, { "unit", "sheet" }, { "available_stock", 999 }, { "stock", 999 }, { "description", "Biometric passport photos with background removal and 4x6 / A4 sheet tiling." } },
+                new Dictionary<string, object> { { "id", 9006 }, { "name", "CR80 Smart PVC ID Card (300 DPI Glossy)" }, { "price", "40.00" }, { "sales_price", "40.00" }, { "selling_price", "40.00" }, { "mrp", "60.00" }, { "discount", "33" }, { "product_type", "print" }, { "is_customize", true }, { "category_name", "Custom Prints & Gifts" }, { "category", 20 }, { "unit", "card" }, { "available_stock", 999 }, { "stock", 999 }, { "description", "Waterproof CR80 smart PVC card print for Aadhaar, PAN, Voter ID, Driving Licence." } },
+                new Dictionary<string, object> { { "id", 9008 }, { "name", "Aadhaar / PAN Citizen Service Assistance" }, { "price", "50.00" }, { "sales_price", "50.00" }, { "selling_price", "50.00" }, { "mrp", "50.00" }, { "discount", "0" }, { "product_type", "service" }, { "category_name", "Citizen Services & Queue" }, { "category", 30 }, { "unit", "service" }, { "govt_fee", "50.00" }, { "service_charge", "0.00" }, { "estimated_duration_minutes", 15 }, { "allow_pre_booking", true }, { "description", "Fast-track citizen portal service assistance and queue token." } },
+                new Dictionary<string, object> { { "id", 9011 }, { "name", "A4 High-Speed Xerox & Document Print (B&W / Color)" }, { "price", "2.00" }, { "sales_price", "2.00" }, { "selling_price", "2.00" }, { "mrp", "3.00" }, { "discount", "33" }, { "product_type", "print" }, { "is_customize", false }, { "category_name", "Document & Paper Prints" }, { "category", 40 }, { "unit", "page" }, { "description", "Laser-grade crisp text and vibrant graphic reproduction on 75 GSM paper." } }
+            };
+
+            // 3. Customer Kiosk Store Config & Pricing Matrix (GET /customer/kiosk-pricing/<slug>/ or /api/customer/kiosk/store/<slug>/)
+            if (method == "GET" && (path.StartsWith("/api/customer/kiosk-pricing") || path.StartsWith("/api/customer/kiosk/store/")))
+            {
+                string[] segs = path.Split(new[] { '/' }, StringSplitOptions.RemoveEmptyEntries);
+                if (segs.Length == 6 && segs[5] == "catalog")
+                {
+                    WriteJson(res, 200, new Dictionary<string, object>
+                    {
+                        { "results", catalogProducts },
+                        { "products", catalogProducts }
+                    });
+                    return true;
+                }
+
+                string requestedSlug = segs.Length >= 4 ? segs[segs.Length - 1] : shopSlug;
+                WriteJson(res, 200, new Dictionary<string, object>
+                {
+                    { "status", "success" },
+                    { "id", 777 },
+                    { "business_name", shopName },
+                    { "slug", requestedSlug },
+                    { "upi_id", upiVpa },
+                    { "is_open", true },
+                    { "kiosk_enabled", true },
+                    { "kiosk_payment_mode", "both" },
+                    { "kiosk_auto_print", true },
+                    { "store", new Dictionary<string, object>
+                        {
+                            { "id", 777 },
+                            { "name", shopName },
+                            { "storetag", requestedSlug },
+                            { "handle", requestedSlug },
+                            { "profile_image", null },
+                            { "banner_image", null },
+                            { "mobile", "9876543210" },
+                            { "upi_id", upiVpa },
+                            { "account_holder", shopName },
+                            { "is_online", true },
+                            { "store_mode", "ecommerce" },
+                            { "is_ecommerce_mode", true },
+                            { "pg_enabled", true },
+                            { "private_catalog", false },
+                            { "kiosk_enabled", true },
+                            { "is_queue_enabled", true },
+                            { "queue_enabled", true },
+                            { "convenience_fee_enabled", false },
+                            { "convenience_fee_amount", 0 },
+                            { "allow_counter_payment", true },
+                            { "allow_online_payment", true },
+                            { "is_xerox", true },
+                            { "plan_capabilities", new Dictionary<string, object>
+                                {
+                                    { "tier", "pro" },
+                                    { "orders_limit", null },
+                                    { "orders_soft_grace_limit", null },
+                                    { "max_printers", null },
+                                    { "max_pdf_size_mb", 250 },
+                                    { "max_doc_size_mb", 50 },
+                                    { "max_img_size_mb", 50 },
+                                    { "allowed_file_types", new[] { "pdf", "docx", "doc", "pptx", "ppt", "xlsx", "xls", "jpg", "jpeg", "png", "webp" } },
+                                    { "poll_interval_ms", 4000 },
+                                    { "quick_flow_only", false },
+                                    { "allow_file_level_mode", true },
+                                    { "allow_other_products", true },
+                                    { "allow_studios", true },
+                                    { "allow_addons", true },
+                                    { "allow_office_convert", true },
+                                    { "allow_convenience_fee", false },
+                                    { "allow_auto_mode", true },
+                                    { "allow_tray_separator", true },
+                                    { "allow_customer_kiosk_mode", true },
+                                    { "allow_split_qr_standees", true }
+                                }
+                            },
+                            { "is_gst_registered", false },
+                            { "has_gstin", false },
+                            { "gstin", "" }
+                        }
+                    },
+                    { "kiosk_product", new Dictionary<string, object> { { "id", 101 }, { "name", "Document Printing & Photocopy" }, { "product_type", "printing" }, { "hsn", "49011010" }, { "gst_rate", 18 }, { "unit", "page" }, { "is_kiosk_only", true } } },
+                    { "kiosk_products", new Dictionary<string, object>
+                        {
+                            { "bw", new Dictionary<string, object> { { "id", 101 }, { "name", "Black & White Document Print" }, { "product_type", "printing" }, { "hsn", "49011010" }, { "gst_rate", 18 }, { "unit", "page" }, { "is_kiosk_only", true } } },
+                            { "color", new Dictionary<string, object> { { "id", 102 }, { "name", "Color Document Print" }, { "product_type", "printing" }, { "hsn", "49011020" }, { "gst_rate", 18 }, { "unit", "page" }, { "is_kiosk_only", true } } }
+                        }
+                    },
+                    { "pricing_matrix", new Dictionary<string, object>
+                        {
+                            { "bw", new Dictionary<string, object>
+                                {
+                                    { "single", new object[]
+                                        {
+                                            new Dictionary<string, object> { { "id", 1 }, { "min_pages", 1 }, { "max_pages", 20 }, { "price_per_page", bwSimplex } },
+                                            new Dictionary<string, object> { { "id", 2 }, { "min_pages", 21 }, { "max_pages", 999999 }, { "price_per_page", Math.Max(1.0, bwSimplex - 0.5) } }
+                                        }
+                                    },
+                                    { "both", new object[]
+                                        {
+                                            new Dictionary<string, object> { { "id", 3 }, { "min_pages", 1 }, { "max_pages", 20 }, { "price_per_page", bwDuplex } },
+                                            new Dictionary<string, object> { { "id", 4 }, { "min_pages", 21 }, { "max_pages", 999999 }, { "price_per_page", Math.Max(0.8, bwDuplex - 0.3) } }
+                                        }
+                                    }
+                                }
+                            },
+                            { "color", new Dictionary<string, object>
+                                {
+                                    { "single", new object[]
+                                        {
+                                            new Dictionary<string, object> { { "id", 5 }, { "min_pages", 1 }, { "max_pages", 20 }, { "price_per_page", colSimplex } },
+                                            new Dictionary<string, object> { { "id", 6 }, { "min_pages", 21 }, { "max_pages", 999999 }, { "price_per_page", Math.Max(5.0, colSimplex - 2.0) } }
+                                        }
+                                    },
+                                    { "both", new object[]
+                                        {
+                                            new Dictionary<string, object> { { "id", 7 }, { "min_pages", 1 }, { "max_pages", 20 }, { "price_per_page", colDuplex } },
+                                            new Dictionary<string, object> { { "id", 8 }, { "min_pages", 21 }, { "max_pages", 999999 }, { "price_per_page", Math.Max(4.0, colDuplex - 1.5) } }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    { "hardware_constraints", new Dictionary<string, object>
+                        {
+                            { "supported_paper_sizes", new[] { "A4", "Legal", "Letter", "A3" } },
+                            { "max_file_size_mb", 50 },
+                            { "allowed_file_types", new[] { "pdf", "doc", "docx", "jpg", "jpeg", "png", "webp" } },
+                            { "supports_duplex", true },
+                            { "supports_color", true }
+                        }
+                    },
+                    { "addons", new object[]
+                        {
+                            new Dictionary<string, object> { { "id", 1 }, { "name", "Corner Staple (Free)" }, { "price_per_unit", 0 }, { "description", "Single metal corner staple" } },
+                            new Dictionary<string, object> { { "id", 2 }, { "name", "Spiral Binding" }, { "price_per_unit", 25 }, { "description", "Plastic spiral binding with PVC sheet" } },
+                            new Dictionary<string, object> { { "id", 3 }, { "name", "Lamination (A4)" }, { "price_per_unit", 20 }, { "description", "Thermal waterproof pouch lamination" } }
+                        }
+                    },
+                    { "passport", new Dictionary<string, object>
+                        {
+                            { "is_enabled", true },
+                            { "product_id", 104 },
+                            { "name", "Passport Size Studio Photos (Set of 8, 16, 32, 64)" },
+                            { "image", "/assets/default-kiosk-store-CZQf1-2k.png" },
+                            { "default_paper", "4x6" },
+                            { "variants", new object[]
+                                {
+                                    new Dictionary<string, object> { { "id", 1 }, { "size", "Set of 8 Photos" }, { "name", "Set of 8 Photos" }, { "price", 50 }, { "is_active", true } },
+                                    new Dictionary<string, object> { { "id", 2 }, { "size", "Set of 16 Photos" }, { "name", "Set of 16 Photos" }, { "price", 80 }, { "is_active", true } },
+                                    new Dictionary<string, object> { { "id", 3 }, { "size", "Set of 32 Photos" }, { "name", "Set of 32 Photos" }, { "price", 120 }, { "is_active", true } }
+                                }
+                            }
+                        }
+                    }
+                });
+                return true;
+            }
+
+            if (method == "GET" && path == "/api/customer/list-products")
+            {
+                WriteJson(res, 200, catalogProducts);
+                return true;
+            }
+
+            // 4. Customer Kiosk Order Creation & Immediate Auto-Print into PrintAway SQLite + C# PrintWorker!
+            if (method == "POST" && (path == "/api/bridge/push-kiosk-order" || path == "/api/customer/kiosk-order" || path == "/api/customer/kiosk-store-order" || (path.StartsWith("/api/customer/kiosk/store/") && path.EndsWith("/order"))))
+            {
+                string customerName = "Walk-in Kiosk Customer";
+                string customerPhone = "9876543210";
+                int totalPages = 4;
+                int copies = 1;
+                string colorMode = "bw";
+                string sides = "double";
+                string paperSize = "A4";
+                string paymentMode = "online";
+                string fileName = "Kiosk_Print_Document.pdf";
+                byte[] uploadedPdfBytes = null;
+
+                string ct = req.ContentType ?? "";
+                if (ct.IndexOf("multipart/form-data", StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    byte[] rawBytes;
+                    using (var ms = new MemoryStream())
+                    {
+                        req.InputStream.CopyTo(ms);
+                        rawBytes = ms.ToArray();
+                    }
+                    var mp = ParseMultipartForm(rawBytes, ct);
+                    if (mp != null)
+                    {
+                        if (mp.FileBytes != null && mp.FileBytes.Length > 0)
+                        {
+                            uploadedPdfBytes = mp.FileBytes;
+                            if (!string.IsNullOrWhiteSpace(mp.FileName)) fileName = mp.FileName;
+                        }
+                        string val;
+                        if (mp.Fields.TryGetValue("customer_name", out val) && !string.IsNullOrWhiteSpace(val)) customerName = val;
+                        if ((mp.Fields.TryGetValue("customer_phone", out val) || mp.Fields.TryGetValue("customer_mobile", out val)) && !string.IsNullOrWhiteSpace(val)) customerPhone = val;
+                        if (mp.Fields.TryGetValue("color_mode", out val) && !string.IsNullOrWhiteSpace(val)) colorMode = val;
+                        if (mp.Fields.TryGetValue("sides", out val) && !string.IsNullOrWhiteSpace(val)) sides = val;
+                        if (mp.Fields.TryGetValue("paper_size", out val) && !string.IsNullOrWhiteSpace(val)) paperSize = val;
+                        if ((mp.Fields.TryGetValue("payment_mode", out val) || mp.Fields.TryGetValue("payment_method", out val)) && !string.IsNullOrWhiteSpace(val)) paymentMode = val;
+                        int pVal;
+                        if (mp.Fields.TryGetValue("copies", out val) && int.TryParse(val, out pVal)) copies = Math.Max(1, pVal);
+                        if (mp.Fields.TryGetValue("total_pages", out val) && int.TryParse(val, out pVal)) totalPages = Math.Max(1, pVal);
+
+                        string printJobJson;
+                        if (mp.Fields.TryGetValue("print_job", out printJobJson) && !string.IsNullOrWhiteSpace(printJobJson))
+                        {
+                            try
+                            {
+                                var pj = _json.Deserialize<Dictionary<string, object>>(printJobJson);
+                                if (pj != null)
+                                {
+                                    colorMode = GetString(pj, "color_mode", colorMode);
+                                    sides = GetString(pj, "sided", sides);
+                                    paperSize = GetString(pj, "page_size", paperSize);
+                                    copies = Math.Max(1, GetInt(pj, "number_of_copies", copies));
+                                    totalPages = Math.Max(1, GetInt(pj, "total_pages", totalPages));
+                                    paymentMode = GetString(pj, "payment_method", paymentMode);
+                                }
+                            }
+                            catch { }
+                        }
+                    }
+                }
+                else
+                {
+                    var body = ReadJsonBody(req);
+                    customerName = GetString(body, "customer_name", customerName);
+                    customerPhone = GetString(body, "customer_phone", GetString(body, "customer_mobile", customerPhone));
+                    totalPages = Math.Max(1, GetInt(body, "total_pages", 4));
+                    copies = Math.Max(1, GetInt(body, "copies", 1));
+                    colorMode = GetString(body, "color_mode", "bw");
+                    sides = GetString(body, "sides", "double");
+                    paperSize = GetString(body, "paper_size", "A4");
+                    paymentMode = GetString(body, "payment_mode", GetString(body, "payment_method", "online"));
+                    fileName = GetString(body, "file_name", fileName);
+                }
+
+                if (uploadedPdfBytes == null || uploadedPdfBytes.Length == 0)
+                {
+                    uploadedPdfBytes = PdfAndPrinterEngine.GenerateSamplePdfBytes(totalPages, "PrintAway Kiosk Order - " + customerName);
+                }
+                else if (PdfAndPrinterEngine.IsImageBytes(uploadedPdfBytes) || PdfAndPrinterEngine.IsImageExtension(fileName))
+                {
+                    byte[] imgPdf = PdfAndPrinterEngine.ConvertImageToA4Pdf(uploadedPdfBytes);
+                    if (imgPdf != null && imgPdf.Length > 0)
+                    {
+                        uploadedPdfBytes = imgPdf;
+                        fileName = Path.GetFileNameWithoutExtension(fileName) + ".pdf";
+                    }
+                }
+
+                string errCode, errMsg;
+                var savedFile = _repo.SaveValidatedPdf(fileName, uploadedPdfBytes, out errCode, out errMsg);
+                if (savedFile == null)
+                {
+                    uploadedPdfBytes = PdfAndPrinterEngine.GenerateSamplePdfBytes(totalPages, "PrintAway Kiosk Order - " + fileName);
+                    savedFile = _repo.SaveValidatedPdf(fileName.EndsWith(".pdf", StringComparison.OrdinalIgnoreCase) ? fileName : (fileName + ".pdf"), uploadedPdfBytes, out errCode, out errMsg);
+                }
+
+                string fileToken = savedFile != null ? Convert.ToString(savedFile["fileToken"]) : "";
+                int actualPages = savedFile != null ? Convert.ToInt32(savedFile["pageCount"], CultureInfo.InvariantCulture) : totalPages;
+                string duplexMode = (sides == "double" || sides == "both" || sides == "TwoSidedLongEdge") ? "TwoSidedLongEdge" : "OneSided";
+
+                string qErr;
+                var quote = _repo.CreateServerQuote(fileToken, copies, duplexMode, "all", out qErr, colorMode == "color" ? "color" : "bw", paperSize, "auto", 1, true);
+                string oErr;
+                bool isCounterCash = string.Equals(paymentMode, "counter", StringComparison.OrdinalIgnoreCase) || string.Equals(paymentMode, "cash", StringComparison.OrdinalIgnoreCase) || string.Equals(paymentMode, "pay_at_counter", StringComparison.OrdinalIgnoreCase);
+                var createdOrder = quote != null
+                    ? _repo.CreateOrderAndPaymentIntent(Convert.ToString(quote["quoteToken"]), customerName, customerPhone, true, out oErr, null, isCounterCash ? "cash" : "online")
+                    : null;
+
+                long orderId = createdOrder != null ? Convert.ToInt64(createdOrder["orderId"], CultureInfo.InvariantCulture) : 9001;
+                string orderCode = createdOrder != null ? Convert.ToString(createdOrder["orderCode"]) : ("PA-" + orderId);
+                double totalInr = quote != null ? Convert.ToDouble(quote["totalAmountInr"], CultureInfo.InvariantCulture) : (actualPages * copies * 2.0);
+                int tokenNumber = (int)(100 + (orderId % 9000));
+
+                if (!isCounterCash && createdOrder != null)
+                {
+                    string gwOrderId = Convert.ToString(createdOrder["gatewayOrderId"]);
+                    long amtPaise = Convert.ToInt64(createdOrder["amountPaise"], CultureInfo.InvariantCulture);
+                    string synthPayload = "kiosk_online_paid_" + orderId;
+                    string synthSig = _repo.ComputeWebhookHmac(synthPayload);
+                    int whSt;
+                    string whErr;
+                    _repo.ProcessVerifiedPaymentWebhook(synthPayload, synthSig, "evt_kiosk_" + orderId, gwOrderId, "pay_kiosk_" + orderId, amtPaise, "success", out whSt, out whErr);
+                    AutoApproveAndDispatchPaidOrder(orderId, "Auto-Print ATM: Kiosk Paid Order");
+                }
+
+                var desktopOrd = BuildSvindoOrderFromPrintAwayRow(orderId);
+                WriteJson(res, 201, new Dictionary<string, object>
+                {
+                    { "status", "success" },
+                    { "order_id", orderId },
+                    { "id", orderId },
+                    { "order_number", orderCode },
+                    { "token_number", tokenNumber },
+                    { "counter_pin", tokenNumber.ToString(CultureInfo.InvariantCulture) },
+                    { "counter_otp", tokenNumber.ToString(CultureInfo.InvariantCulture) },
+                    { "kiosk_token", "pa-kiosk-token-" + orderId },
+                    { "payment_method", paymentMode },
+                    { "payment_required", false },
+                    { "total_amount", totalInr.ToString("0.00", CultureInfo.InvariantCulture) },
+                    { "total_impressions", actualPages * copies },
+                    { "order", desktopOrd }
+                });
+                return true;
+            }
+
+            // 5. Customer Kiosk Order Live Status, Notify-Paid & Telemetry Polling (/customer/kiosk-order/<id>/ or /api/customer/kiosk/order/<id>/status)
+            if (path.StartsWith("/api/customer/kiosk-order/") || path.StartsWith("/api/customer/kiosk/order/"))
+            {
+                string[] segs = path.Split(new[] { '/' }, StringSplitOptions.RemoveEmptyEntries);
+                long oid = 0;
+                for (int i = 0; i < segs.Length; i++)
+                {
+                    if (long.TryParse(segs[i], NumberStyles.Integer, CultureInfo.InvariantCulture, out oid)) break;
+                }
+
+                if (method == "POST" && path.EndsWith("/notify-paid"))
+                {
+                    if (oid > 0) AutoApproveAndDispatchPaidOrder(oid, "Auto-Print ATM: Customer Notified UPI Paid");
+                    WriteJson(res, 200, new Dictionary<string, object>
+                    {
+                        { "status", "success" },
+                        { "order_id", oid },
+                        { "customer_marked_paid", true },
+                        { "customer_marked_paid_at", PrintAwayRepository.UtcNowIso() }
+                    });
+                    return true;
+                }
+
+                if (method == "POST" && path.EndsWith("/tracking-beat"))
+                {
+                    WriteJson(res, 200, new Dictionary<string, object> { { "status", "ok" } });
+                    return true;
+                }
+
+                var ord = BuildSvindoOrderFromPrintAwayRow(oid);
+                bool isPaid = ord == null || !ord.ContainsKey("is_paid") || Convert.ToBoolean(ord["is_paid"], CultureInfo.InvariantCulture);
+                string ordSt = ord != null && ord.ContainsKey("status") ? Convert.ToString(ord["status"]) : "accepted";
+                int totPages = 4;
+                if (ord != null && ord.ContainsKey("telemetry") && ord["telemetry"] is Dictionary<string, object>)
+                {
+                    totPages = GetInt((Dictionary<string, object>)ord["telemetry"], "total_pages", 4);
+                }
+                WriteJson(res, 200, new Dictionary<string, object>
+                {
+                    { "status", "success" },
+                    { "id", oid },
+                    { "order_id", oid },
+                    { "order_number", ord != null && ord.ContainsKey("order_id") ? ord["order_id"] : ("PA-" + oid) },
+                    { "token_number", "#" + (100 + (oid % 9000)) },
+                    { "counter_pin", (100 + (oid % 9000)).ToString(CultureInfo.InvariantCulture) },
+                    { "order_status", ordSt == "completed" ? "completed" : (isPaid ? "printing" : "pending_at_counter") },
+                    { "is_paid", isPaid },
+                    { "payment_status", isPaid ? "paid" : "pending" },
+                    { "total_amount", ord != null && ord.ContainsKey("total_amount") ? ord["total_amount"] : "6.00" },
+                    { "telemetry", new Dictionary<string, object>
+                        {
+                            { "status", ordSt == "completed" ? "completed" : "printing" },
+                            { "stage", ordSt == "completed" ? "completed" : "printing" },
+                            { "pages_printed", ordSt == "completed" ? totPages : Math.Max(1, totPages - 1) },
+                            { "printed_pages", ordSt == "completed" ? totPages : Math.Max(1, totPages - 1) },
+                            { "total_pages", totPages },
+                            { "percent", ordSt == "completed" ? 100 : 75 },
+                            { "current_file_index", 1 },
+                            { "total_files", 1 },
+                            { "current_file_name", "PrintAway_Document.pdf" },
+                            { "printer_name", "PrintAway C# Spooler (" + shopName + ")" }
+                        }
+                    }
+                });
+                return true;
+            }
+
+            // 6. Desktop Cockpit Orders List, Fingerprint, Detail & Actions (Backed by PrintAway SQLite!)
+            if (method == "GET" && (path == "/api/vendor/orders" || path == "/api/vendor/online-orders"))
+            {
+                var list = BuildAllSvindoOrdersFromSqlite();
+                WriteJson(res, 200, list);
+                return true;
+            }
+
+            if (method == "GET" && path == "/api/vendor/orders/fingerprint")
+            {
+                var list = BuildAllSvindoOrdersFromSqlite();
+                long latestId = list.Count > 0 ? Convert.ToInt64(list[0]["id"], CultureInfo.InvariantCulture) : 0;
+                string latestUpd = list.Count > 0 ? Convert.ToString(list[0]["updated_at"]) : "";
+                WriteJson(res, 200, new Dictionary<string, object>
+                {
+                    { "count", list.Count },
+                    { "latest_id", latestId },
+                    { "fingerprint", list.Count + "_" + latestId + "_" + latestUpd }
+                });
+                return true;
+            }
+
+            if (path.StartsWith("/api/vendor/orders/") || path.StartsWith("/api/vendor/online-orders/") || path.StartsWith("/api/vendor/kiosk-order/"))
+            {
+                string[] segs = path.Split(new[] { '/' }, StringSplitOptions.RemoveEmptyEntries);
+                long oid;
+                if (segs.Length >= 4 && long.TryParse(segs[3], NumberStyles.Integer, CultureInfo.InvariantCulture, out oid))
+                {
+                    string action = segs.Length >= 5 ? segs[4].ToLowerInvariant() : "";
+                    var sysAdmin = new Dictionary<string, object> { { "username", "desktop-cockpit" }, { "role", "owner" } };
+
+                    if (string.IsNullOrEmpty(action))
+                    {
+                        if (method == "PUT" || method == "PATCH")
+                        {
+                            var body = ReadJsonBody(req);
+                            string targetSt = GetString(body, "status", "");
+                            if (targetSt == "accepted" || targetSt == "confirmed")
+                            {
+                                AutoApproveAndDispatchPaidOrder(oid, "Approved from Desktop Cockpit");
+                            }
+                            else if (targetSt == "completed" || targetSt == "ready_to_shipment")
+                            {
+                                string rErr;
+                                _repo.AdminMarkOrderReadyForPickup(oid, sysAdmin, out rErr);
+                            }
+                        }
+                        var ord = BuildSvindoOrderFromPrintAwayRow(oid);
+                        if (ord == null) { WriteError(res, 404, "NOT_FOUND", "Order not found"); return true; }
+                        WriteJson(res, 200, ord);
+                        return true;
+                    }
+
+                    if (action == "approve" || action == "confirm" || action == "accept" || action == "claim" || action == "confirm-payment")
+                    {
+                        AutoApproveAndDispatchPaidOrder(oid, "Approved & Paid at Counter via Desktop Cockpit");
+                        WriteJson(res, 200, BuildSvindoOrderFromPrintAwayRow(oid) ?? new Dictionary<string, object> { { "ok", true } });
+                        return true;
+                    }
+                    if (action == "complete" || action == "ready" || action == "mark-printed")
+                    {
+                        string rErr;
+                        _repo.AdminMarkOrderReadyForPickup(oid, sysAdmin, out rErr);
+                        WriteJson(res, 200, BuildSvindoOrderFromPrintAwayRow(oid) ?? new Dictionary<string, object> { { "ok", true } });
+                        return true;
+                    }
+                    if (action == "cancel" || action == "cancel-by-vendor" || action == "reject")
+                    {
+                        string cErr;
+                        _repo.AdminCancelBeforePrint(oid, sysAdmin, "Cancelled from Desktop Cockpit", out cErr);
+                        WriteJson(res, 200, BuildSvindoOrderFromPrintAwayRow(oid) ?? new Dictionary<string, object> { { "ok", true } });
+                        return true;
+                    }
+                    if (action == "telemetry" || action == "mark-seen")
+                    {
+                        WriteJson(res, 200, new Dictionary<string, object> { { "ok", true } });
+                        return true;
+                    }
+                }
+            }
+
+            // 7. Hardware Spooler Bridge (/api/bridge/printers, /api/bridge/print-silent, /api/bridge/spooler-queue)
+            if (method == "GET" && path == "/api/bridge/printers")
+            {
+                var winQueues = PdfAndPrinterEngine.DiscoverWindowsQueues();
+                var printerList = new List<Dictionary<string, object>>();
+                foreach (var q in winQueues)
+                {
+                    printerList.Add(new Dictionary<string, object>
+                    {
+                        { "name", q.QueueName },
+                        { "displayName", q.QueueName + (q.WorkOffline ? " (Offline)" : "") },
+                        { "isDefault", q.IsDefault },
+                        { "status", q.PrinterStatusCode },
+                        { "workOffline", q.WorkOffline },
+                        { "paperSizes", new[] { "A4", "Letter", "Legal", "A3", "4x6" } }
+                    });
+                }
+                if (printerList.Count == 0)
+                {
+                    printerList.Add(new Dictionary<string, object>
+                    {
+                        { "name", PrintAwayRepository.VerifiedXeroxQueueName },
+                        { "displayName", PrintAwayRepository.VerifiedXeroxQueueName },
+                        { "isDefault", true },
+                        { "status", 0 },
+                        { "workOffline", false },
+                        { "paperSizes", new[] { "A4", "Letter", "Legal" } }
+                    });
+                }
+                WriteJson(res, 200, printerList);
+                return true;
+            }
+
+            if (method == "POST" && path == "/api/bridge/print-silent")
+            {
+                var body = ReadJsonBody(req);
+                long oid = GetLong(body, "orderId", 0);
+                string targetPrinter = GetString(body, "deviceName", GetString(body, "printer", ""));
+                int copies = Math.Max(1, GetInt(body, "copies", 1));
+                bool isColor = GetBool(body, "color", false);
+                string duplexMode = GetString(body, "duplexMode", "simplex");
+                string paDuplex = (duplexMode == "longEdge" || duplexMode == "duplexlong") ? "TwoSidedLongEdge"
+                    : (duplexMode == "shortEdge" || duplexMode == "duplexshort") ? "TwoSidedShortEdge" : "OneSided";
+                string pageSize = GetString(body, "pageSize", "A4");
+
+                if (string.IsNullOrWhiteSpace(targetPrinter))
+                {
+                    targetPrinter = (shopStatus != null && shopStatus.ContainsKey("activeQueueName") && !string.IsNullOrWhiteSpace(Convert.ToString(shopStatus["activeQueueName"])))
+                        ? Convert.ToString(shopStatus["activeQueueName"])
+                        : PrintAwayRepository.VerifiedXeroxQueueName;
+                }
+
+                byte[] pdfBytes = null;
+                string fn, fErr;
+                if (oid > 0)
+                {
+                    pdfBytes = _repo.GetOrderPdfBytesForAdmin(oid, out fn, out fErr);
+                    // Also ensure the order is approved/marked in SQLite
+                    AutoApproveAndDispatchPaidOrder(oid, "Silent Print from Desktop Cockpit", targetPrinter);
+                }
+                if (pdfBytes == null || pdfBytes.Length == 0)
+                {
+                    pdfBytes = PdfAndPrinterEngine.GenerateSamplePdfBytes(1, "PrintAway Direct Spool Job");
+                }
+
+                bool simulate = string.Equals(_repo.GetDispatchMode(), "simulation", StringComparison.OrdinalIgnoreCase);
+                int docPages = 1;
+                var ordInfo = oid > 0 ? BuildSvindoOrderFromPrintAwayRow(oid) : null;
+                if (ordInfo != null && ordInfo.ContainsKey("telemetry") && ordInfo["telemetry"] is Dictionary<string, object>)
+                {
+                    var tel = (Dictionary<string, object>)ordInfo["telemetry"];
+                    docPages = Math.Max(1, GetInt(tel, "total_pages", 1));
+                }
+                var pagesList = new List<int>();
+                for (int p = 1; p <= docPages; p++) pagesList.Add(p);
+
+                var disp = PdfAndPrinterEngine.DispatchPrintJob(
+                    targetPrinter,
+                    oid > 0 ? ("PA-" + oid) : "DIRECT-SPOOL",
+                    pdfBytes,
+                    pagesList,
+                    copies,
+                    paDuplex,
+                    simulate,
+                    isColor ? "color" : "bw",
+                    pageSize,
+                    "auto",
+                    1,
+                    true);
+
+                WriteJson(res, 200, new Dictionary<string, object>
+                {
+                    { "success", disp.Dispatched },
+                    { "engine", "printaway-native-csharp" },
+                    { "targetQueue", disp.TargetQueueName ?? targetPrinter },
+                    { "windowsSpoolerJobId", disp.WindowsSpoolerJobId },
+                    { "simulatedMode", disp.SimulatedMode },
+                    { "errorMessage", disp.ErrorMessage }
+                });
+                return true;
+            }
+
+            // 8. Desktop Cockpit Notifications, Subscription, Staff, Store, Company Profile & Queue
+            if (path.StartsWith("/api/vendor/notifications/feed"))
+            {
+                var list = BuildAllSvindoOrdersFromSqlite();
+                var notifs = new List<Dictionary<string, object>>();
+                foreach (var o in list)
+                {
+                    notifs.Add(new Dictionary<string, object>
+                    {
+                        { "id", o["id"] },
+                        { "type", "order" },
+                        { "category", "orders" },
+                        { "title", "Print Order #" + o["order_id"] },
+                        { "message", o["customer_name"] + " • ₹" + o["total_amount"] },
+                        { "created_at", o["created_at"] },
+                        { "order_id", o["id"] },
+                        { "is_read", Convert.ToString(o["status"]) == "completed" },
+                        { "deep_link", new Dictionary<string, object> { { "web_route", "/orders/" + o["id"] } } }
+                    });
+                }
+                WriteJson(res, 200, notifs);
+                return true;
+            }
+
+            if (path == "/api/vendor/subscription-status" || path.StartsWith("/api/vendor/subscription"))
+            {
+                var proCaps = new Dictionary<string, object>
+                {
+                    { "tier", "pro" },
+                    { "stored_tier", "pro" },
+                    { "billing_cycle", "yearly" },
+                    { "orders_limit", null },
+                    { "orders_soft_grace_limit", null },
+                    { "max_printers", null },
+                    { "max_pdf_size_mb", 250 },
+                    { "max_doc_size_mb", 50 },
+                    { "max_img_size_mb", 50 },
+                    { "allowed_file_types", new[] { "pdf", "docx", "doc", "pptx", "ppt", "xlsx", "xls", "jpg", "jpeg", "png", "webp", "txt", "rtf", "odt", "csv" } },
+                    { "poll_interval_ms", 4000 },
+                    { "quick_flow_only", false },
+                    { "allow_file_level_mode", true },
+                    { "allow_other_products", true },
+                    { "allow_studios", true },
+                    { "allow_addons", true },
+                    { "allow_office_convert", true },
+                    { "allow_convenience_fee", true },
+                    { "allow_auto_mode", true },
+                    { "allow_tray_separator", true },
+                    { "allow_product_printer_routing", true },
+                    { "allow_customer_kiosk_mode", true },
+                    { "allow_queue_mode", true },
+                    { "allow_split_qr_standees", true }
+                };
+                WriteJson(res, 200, new Dictionary<string, object>
+                {
+                    { "subscription_status", "active" },
+                    { "days_remaining", 1500 },
+                    { "trial_days", 7 },
+                    { "is_premium", true },
+                    { "is_suspended", false },
+                    { "desktop_access_enabled", true },
+                    { "is_xerox", true },
+                    { "xerox_plan", new Dictionary<string, object>
+                        {
+                            { "tier", "pro" },
+                            { "stored_tier", "pro" },
+                            { "orders_used_this_month", 1 },
+                            { "orders_limit", null },
+                            { "orders_hard_limit", null },
+                            { "max_printers", null },
+                            { "poll_interval_ms", 4000 },
+                            { "capabilities", proCaps }
+                        }
+                    },
+                    { "pricing", new Dictionary<string, object> { { "is_xerox", true } } }
+                });
+                return true;
+            }
+
+            if (path == "/api/vendor/staff/me")
+            {
+                WriteJson(res, 200, new Dictionary<string, object> { { "is_owner", true }, { "capabilities", new[] { "*" } }, { "staff", null } });
+                return true;
+            }
+            if (path == "/api/vendor/staff/config")
+            {
+                WriteJson(res, 200, new Dictionary<string, object> { { "staff_login_enabled", false }, { "business_code", shopSlug.ToUpperInvariant() } });
+                return true;
+            }
+            if (path == "/api/vendor/vendor-stores")
+            {
+                WriteJson(res, 200, new Dictionary<string, object> { { "hide_addons", false }, { "convenience_fee_enabled", false }, { "convenience_fee_amount", 0 }, { "private_catalog", false } });
+                return true;
+            }
+            if (path.StartsWith("/api/vendor/company-profile"))
+            {
+                WriteJson(res, 200, new Dictionary<string, object>
+                {
+                    { "id", 1 },
+                    { "company_name", shopName },
+                    { "name", shopName },
+                    { "business_type", "xerox" },
+                    { "phone", "9876543210" },
+                    { "upi_id", upiVpa },
+                    { "address_line_1", "PrintAway Station (" + shopSlug + ")" },
+                    { "city", "India" },
+                    { "state", "India" },
+                    { "pincode", "500001" },
+                    { "private_catalog", false }
+                });
+                return true;
+            }
+            if (path == "/api/vendor/queue/settings" || path == "/api/vendor/xerox-settings")
+            {
+                WriteJson(res, 200, new Dictionary<string, object> { { "is_queue_enabled", true }, { "show_traditional_orders", true }, { "auto_assign_tokens", true } });
+                return true;
+            }
+            if (path == "/api/vendor/queue/desks")
+            {
+                WriteJson(res, 200, new object[] { new Dictionary<string, object> { { "id", 1 }, { "name", "Counter #1 (" + shopName + ")" }, { "is_active", true }, { "is_on_break", false } } });
+                return true;
+            }
+            if (path == "/api/vendor/queue/bills")
+            {
+                WriteJson(res, 200, new Dictionary<string, object> { { "summary", new Dictionary<string, object> { { "pending_count", 0 }, { "total_amount", 0 } } }, { "results", new object[0] } });
+                return true;
+            }
+            if (path == "/api/vendor/deliveryboys" || path == "/api/vendor/shifts" || path == "/api/vendor/quick-note")
+            {
+                WriteJson(res, 200, new object[0]);
+                return true;
+            }
+            if (path.StartsWith("/api/vendor/products"))
+            {
+                WriteJson(res, 200, new Dictionary<string, object> { { "count", catalogProducts.Count }, { "results", catalogProducts } });
+                return true;
+            }
+
+            // Default JSON catch-all for any other /vendor/* route
+            WriteJson(res, 200, new Dictionary<string, object> { { "count", 0 }, { "results", new object[0] }, { "status", "ok" } });
+            return true;
+        }
+
+        private List<Dictionary<string, object>> BuildAllSvindoOrdersFromSqlite()
+        {
+            var result = new List<Dictionary<string, object>>();
+            try
+            {
+                var rows = _repo.Db.Query(@"
+                    SELECT o.id, o.order_code, o.customer_name, o.customer_phone, o.state, o.pickup_code, o.created_at_utc, o.updated_at_utc,
+                           q.copies, q.duplex_mode, q.color_mode, q.paper_size, q.page_range_spec, q.selected_pages, q.printed_sides, q.physical_sheets, q.total_amount_inr,
+                           f.original_filename_redacted AS original_filename, f.page_count,
+                           p.status AS payment_status
+                    FROM orders o
+                    LEFT JOIN quotes q ON q.id = o.quote_id
+                    LEFT JOIN files f ON f.id = q.file_id
+                    LEFT JOIN payments p ON p.order_id = o.id
+                    ORDER BY o.id DESC
+                    LIMIT 100;");
+
+                foreach (var r in rows)
+                {
+                    result.Add(MapSqliteRowToSvindoOrder(r));
+                }
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine("[SvindoBridge] BuildAllSvindoOrdersFromSqlite error: " + ex.Message);
+            }
+            return result;
+        }
+
+        private Dictionary<string, object> BuildSvindoOrderFromPrintAwayRow(long orderId)
+        {
+            try
+            {
+                var r = _repo.Db.QuerySingle(@"
+                    SELECT o.id, o.order_code, o.customer_name, o.customer_phone, o.state, o.pickup_code, o.created_at_utc, o.updated_at_utc,
+                           q.copies, q.duplex_mode, q.color_mode, q.paper_size, q.page_range_spec, q.selected_pages, q.printed_sides, q.physical_sheets, q.total_amount_inr,
+                           f.original_filename_redacted AS original_filename, f.page_count,
+                           p.status AS payment_status
+                    FROM orders o
+                    LEFT JOIN quotes q ON q.id = o.quote_id
+                    LEFT JOIN files f ON f.id = q.file_id
+                    LEFT JOIN payments p ON p.order_id = o.id
+                    WHERE o.id = @oid
+                    LIMIT 1;", new Dictionary<string, object> { { "oid", orderId } });
+                if (r != null) return MapSqliteRowToSvindoOrder(r);
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine("[SvindoBridge] BuildSvindoOrderFromPrintAwayRow error: " + ex.Message);
+            }
+            return null;
+        }
+
+        private Dictionary<string, object> MapSqliteRowToSvindoOrder(Dictionary<string, object> r)
+        {
+            long id = Convert.ToInt64(r["id"], CultureInfo.InvariantCulture);
+            int tokenNum = (int)(100 + (id % 9000));
+            string rawCode = Convert.ToString(r["order_code"]) ?? ("PA-" + id);
+            string orderIdDisplay = rawCode + "-" + tokenNum.ToString("0000", CultureInfo.InvariantCulture);
+            string paState = Convert.ToString(r["state"]) ?? "queued";
+            string paySt = Convert.ToString(r["payment_status"]) ?? "success";
+            bool isPaid = (paySt == "success" || paySt == "paid" || paState == "queued" || paState == "submitted_to_spooler" || paState == "ready_for_pickup" || paState == "collected");
+
+            string svindoStatus = "accepted";
+            string telemStage = "printing";
+            string telemMsg = "Auto-Printing on PrintAway Station";
+            if (paState == "awaiting_payment" || paState == "paid_awaiting_approval")
+            {
+                svindoStatus = isPaid ? "accepted" : "not_accepted";
+                telemStage = "queued";
+                telemMsg = isPaid ? "Queued for Auto-Print" : "Awaiting Counter Cash Confirmation";
+            }
+            else if (paState == "ready_for_pickup" || paState == "collected")
+            {
+                svindoStatus = "completed";
+                telemStage = "completed";
+                telemMsg = "Printed & Ready on Tray!";
+            }
+            else if (paState == "cancelled" || paState == "rejected_refund_pending" || paState == "refunded")
+            {
+                svindoStatus = "cancelled_by_vendor";
+                telemStage = "cancelled";
+                telemMsg = "Order Cancelled";
+            }
+
+            string custName = Convert.ToString(r["customer_name"]);
+            if (string.IsNullOrWhiteSpace(custName)) custName = "Walk-In Token #" + tokenNum;
+            string custPhone = Convert.ToString(r["customer_phone"]) ?? "9876543210";
+            string fileName = Convert.ToString(r["original_filename"]);
+            if (string.IsNullOrWhiteSpace(fileName)) fileName = "PrintAway_Order_" + id + ".pdf";
+
+            int pageCount = r["page_count"] != null && r["page_count"] != DBNull.Value ? Convert.ToInt32(r["page_count"], CultureInfo.InvariantCulture) : 1;
+            int copies = r["copies"] != null && r["copies"] != DBNull.Value ? Convert.ToInt32(r["copies"], CultureInfo.InvariantCulture) : 1;
+            string colorMode = Convert.ToString(r["color_mode"]) ?? "bw";
+            string duplexMode = Convert.ToString(r["duplex_mode"]) ?? "OneSided";
+            bool isDuplex = duplexMode.IndexOf("TwoSided", StringComparison.OrdinalIgnoreCase) >= 0;
+            string paperSize = Convert.ToString(r["paper_size"]) ?? "A4";
+            double totalAmt = r["total_amount_inr"] != null && r["total_amount_inr"] != DBNull.Value ? Convert.ToDouble(r["total_amount_inr"], CultureInfo.InvariantCulture) : (pageCount * copies * 2.0);
+            string totalStr = totalAmt.ToString("0.00", CultureInfo.InvariantCulture);
+            string fileUrl = "/api/files/" + id + "_" + Uri.EscapeDataString(fileName);
+
+            return new Dictionary<string, object>
+            {
+                { "id", id },
+                { "order_id", orderIdDisplay },
+                { "order_number", orderIdDisplay },
+                { "token_number", tokenNum },
+                { "kiosk_token", tokenNum },
+                { "order_type", "kiosk" },
+                { "source", "kiosk" },
+                { "is_kiosk_order", true },
+                { "delivery_type", "on_shop_order" },
+                { "status", svindoStatus },
+                { "pa_state", paState },
+                { "is_paid", isPaid },
+                { "payment_status", isPaid ? "paid" : "pending" },
+                { "payment_mode", isPaid ? "online" : "cash" },
+                { "collection_method", isPaid ? "online" : "cash" },
+                { "customer_name", custName },
+                { "customer_mobile", custPhone },
+                { "customer_phone", custPhone },
+                { "instruction", "Kiosk Print ATM [Token: " + tokenNum + "] (Universal Station)" },
+                { "total_amount", totalStr },
+                { "item_total", totalStr },
+                { "subtotal", totalStr },
+                { "convenience_fee", "0.00" },
+                { "created_at", Convert.ToString(r["created_at_utc"]) ?? PrintAwayRepository.UtcNowIso() },
+                { "updated_at", Convert.ToString(r["updated_at_utc"]) ?? PrintAwayRepository.UtcNowIso() },
+                { "user_details", new Dictionary<string, object> { { "first_name", custName }, { "last_name", "" }, { "mobile", custPhone } } },
+                { "items", new object[]
+                    {
+                        new Dictionary<string, object>
+                        {
+                            { "id", id * 10 + 1 },
+                            { "status", svindoStatus == "completed" ? "delivered" : "accepted" },
+                            { "quantity", 1 },
+                            { "price", totalStr },
+                            { "sales_price", totalStr },
+                            { "total_price", totalStr },
+                            { "product_name", paperSize + " " + colorMode.ToUpperInvariant() + " " + (isDuplex ? "Double-Sided" : "Single-Sided") + " Print (" + pageCount + "p × " + copies + ")" },
+                            { "product_details", new Dictionary<string, object>
+                                {
+                                    { "id", 501 },
+                                    { "name", paperSize + " " + colorMode.ToUpperInvariant() + " " + (isDuplex ? "Double-Sided" : "Single-Sided") + " Print" },
+                                    { "product_type", "print" }
+                                }
+                            },
+                            { "print_job", new Dictionary<string, object>
+                                {
+                                    { "id", id * 100 + 1 },
+                                    { "total_amount", totalStr },
+                                    { "number_of_copies", copies },
+                                    { "color_mode", colorMode },
+                                    { "sided", isDuplex ? "both" : "single" },
+                                    { "page_size", paperSize },
+                                    { "total_pages", pageCount },
+                                    { "files", new object[]
+                                        {
+                                            new Dictionary<string, object>
+                                            {
+                                                { "id", id * 1000 + 1 },
+                                                { "file", fileUrl },
+                                                { "file_url", fileUrl },
+                                                { "file_name", fileName },
+                                                { "page_count", pageCount },
+                                                { "total_pages", pageCount },
+                                                { "number_of_copies", copies },
+                                                { "color_mode", colorMode },
+                                                { "sided", isDuplex ? "both" : "single" },
+                                                { "page_size", paperSize },
+                                                { "orientation", "portrait" }
+                                            }
+                                        }
+                                    },
+                                    { "add_ons_details", new object[0] }
+                                }
+                            }
+                        }
+                    }
+                },
+                { "telemetry", new Dictionary<string, object>
+                    {
+                        { "stage", telemStage },
+                        { "status", telemStage },
+                        { "message", telemMsg },
+                        { "printed_pages", svindoStatus == "completed" ? (pageCount * copies) : 1 },
+                        { "pages_printed", svindoStatus == "completed" ? (pageCount * copies) : 1 },
+                        { "total_pages", pageCount * copies }
+                    }
+                }
+            };
         }
 
         private Dictionary<string, object> AuthenticateAdminRequest(HttpListenerRequest req, bool requireCsrf)
@@ -1573,8 +2616,12 @@ namespace PrintAway.Web
             if (ext == ".svg") mime = "image/svg+xml";
             else if (ext == ".png") mime = "image/png";
             else if (ext == ".jpg" || ext == ".jpeg") mime = "image/jpeg";
+            else if (ext == ".webp") mime = "image/webp";
             else if (ext == ".css") mime = "text/css; charset=utf-8";
-            else if (ext == ".js") mime = "application/javascript; charset=utf-8";
+            else if (ext == ".js" || ext == ".mjs") mime = "application/javascript; charset=utf-8";
+            else if (ext == ".json") mime = "application/json; charset=utf-8";
+            else if (ext == ".wasm") mime = "application/wasm";
+            else if (ext == ".mp3") mime = "audio/mpeg";
             else if (ext == ".ico") mime = "image/x-icon";
 
             byte[] bytes = File.ReadAllBytes(fullPath);

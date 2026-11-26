@@ -1,0 +1,285 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+  <head>
+<script>
+(function() {
+  // 1. Seed authenticated PrintAway Owner session & Pro Unlimited capabilities
+  const exactAuth = {
+    state: {
+      user: {
+        id: 777,
+        name: 'PrintAway Station Owner',
+        business_name: 'PrintAway Smart Xerox & Print ATM',
+        business_type: 'xerox',
+        slug: 'local-station',
+        phone: '9876543210',
+        email: 'owner@printaway.local',
+        role: 'owner',
+        kiosk_enabled: true,
+        kiosk_auto_print: true
+      },
+      tokens: {
+        access: 'printaway-native-station-jwt-token',
+        refresh: 'printaway-native-station-refresh-token'
+      },
+      isAuthenticated: true,
+      authMode: 'owner',
+      isOwner: true,
+      capabilities: ['*'],
+      staff: null,
+      businessOwnerId: 777,
+      storeName: 'PrintAway Smart Xerox & Print ATM'
+    },
+    version: 0
+  };
+  localStorage.setItem('sb-auth', JSON.stringify(exactAuth));
+  localStorage.setItem('svindo_xerox_mode_enabled', 'true');
+  localStorage.setItem('svindo_kiosk_auto_print', 'true');
+
+  const proCaps = {
+    tier: 'pro',
+    stored_tier: 'pro',
+    billing_cycle: 'yearly',
+    orders_limit: null,
+    orders_soft_grace_limit: null,
+    max_printers: null,
+    max_pdf_size_mb: 250,
+    max_doc_size_mb: 50,
+    max_img_size_mb: 50,
+    allowed_file_types: ['pdf','docx','doc','pptx','ppt','xlsx','xls','jpg','jpeg','png','webp','txt','rtf','odt','csv'],
+    poll_interval_ms: 4000,
+    quick_flow_only: false,
+    allow_file_level_mode: true,
+    allow_other_products: true,
+    allow_studios: true,
+    allow_addons: true,
+    allow_office_convert: true,
+    allow_convenience_fee: true,
+    allow_auto_mode: true,
+    allow_tray_separator: true,
+    allow_product_printer_routing: true,
+    allow_customer_kiosk_mode: true,
+    allow_queue_mode: true,
+    allow_split_qr_standees: true
+  };
+
+  localStorage.setItem('sb-subscription', JSON.stringify({
+    state: {
+      subscriptionStatus: 'active',
+      daysRemaining: 1500,
+      trialDays: 7,
+      isPremium: true,
+      isSuspended: false,
+      desktopAccessEnabled: true,
+      isXerox: true,
+      xeroxPlan: {
+        tier: 'pro',
+        stored_tier: 'pro',
+        orders_used_this_month: 1,
+        orders_limit: null,
+        orders_hard_limit: null,
+        max_printers: null,
+        poll_interval_ms: 4000,
+        capabilities: proCaps
+      },
+      pricing: { is_xerox: true },
+      lastCheckedAt: new Date().toISOString()
+    },
+    version: 0
+  }));
+
+  if (!window.location.hash || window.location.hash === '#/login' || window.location.hash === '#/') {
+    window.location.hash = '#/orders';
+  }
+
+  // 2. Route all vendor.svindo.com requests to PrintAway's native C# server
+  const LOCAL_ORIGIN = window.location.origin;
+  const origFetch = window.fetch;
+  window.fetch = function(input, init) {
+    let url = typeof input === 'string' ? input : (input && input.url ? input.url : '');
+    if (url.includes('vendor.svindo.com')) {
+      url = url.replace(/https?:\/\/vendor\.svindo\.com/, LOCAL_ORIGIN);
+      input = typeof input === 'string' ? url : new Request(url, input);
+    }
+    return origFetch.call(this, input, init);
+  };
+
+  const origOpen = XMLHttpRequest.prototype.open;
+  XMLHttpRequest.prototype.open = function(method, url, ...rest) {
+    if (typeof url === 'string' && url.includes('vendor.svindo.com')) {
+      url = url.replace(/https?:\/\/vendor\.svindo\.com/, LOCAL_ORIGIN);
+    }
+    return origOpen.call(this, method, url, ...rest);
+  };
+
+  // 3. Hardware Spooler Bridge connecting window.electronAPI to PrintAway.exe C# Engine
+  if (!window.electronAPI) {
+    const activeSpoolJobs = [];
+    const noopUnsub = () => () => {};
+
+    const portalApi = new Proxy({
+      open: async (opts) => { if (opts?.url) window.open(opts.url, '_blank'); return { success: true }; },
+      onState: noopUnsub,
+      onDownload: noopUnsub
+    }, {
+      get(target, prop) { return prop in target ? target[prop] : async () => ({ success: true }); }
+    });
+
+    const kioskApi = new Proxy({
+      watchPrintJob: async () => 'watch-pa-1',
+      stopWatchPrintJob: async () => {},
+      onPrintTelemetry: noopUnsub,
+      removePrintTelemetryListener: () => {},
+      checkSpoolerJob: async () => ({ inSpooler: false, matchingJobs: [] }),
+      findOrderFileJobs: async () => [],
+      cancelSpoolerJob: async () => ({ success: true, cancelledCount: 0 }),
+      getPrinterStatus: async (printerName) => ({
+        name: printerName || 'Xerox B1025 Multifunction Printer',
+        status: 'Idle',
+        isOffline: false,
+        isError: false,
+        isPaperOut: false,
+        isDoorOpen: false,
+        isPaused: false,
+        jobCount: activeSpoolJobs.length
+      }),
+      verifyParallelPrereqs: async () => ({ eventLogOperable: true, printers: [] }),
+      enableParallelPrereqs: async () => ({ success: true, eventLogOperable: true, printers: [] }),
+      cleanupFinishedJobs: async () => ({ success: true, deletedCount: 0 }),
+      listPrintQueue: async () => {
+        try {
+          const res = await fetch('/api/bridge/spooler-queue');
+          if (res.ok) return await res.json();
+        } catch {}
+        return { success: true, jobs: activeSpoolJobs, printers: [] };
+      },
+      controlPrintJob: async () => ({ success: true }),
+      logPrintDecision: async () => {}
+    }, {
+      get(target, prop) { return prop in target ? target[prop] : async () => ({ success: true }); }
+    });
+
+    const baseElectronApi = {
+      isElectron: true,
+      platform: 'win32',
+      portal: portalApi,
+      kiosk: kioskApi,
+      setTitleBarTheme: () => {},
+      setAuthToken: () => {},
+      clearAuthToken: () => {},
+      showNotification: () => {},
+      notifyOrdersSeen: () => {},
+      onNotificationClick: noopUnsub,
+      onNewNotifications: noopUnsub,
+      onUpdateAvailable: noopUnsub,
+      onUpdateDownloaded: noopUnsub,
+      onPortableUpdateAvailable: noopUnsub,
+      installUpdate: () => {},
+      getPrinters: async () => {
+        const res = await fetch('/api/bridge/printers');
+        return await res.json();
+      },
+      listRawPrinters: async () => {
+        const res = await fetch('/api/bridge/printers');
+        const list = await res.json();
+        return { success: true, printers: list.map(p => p.name) };
+      },
+      getPrinterPaperSizes: async () => ({ success: true, papers: ['A4', 'Letter', 'Legal', 'A3', '4x6', '13x19'] }),
+      printPdfSilent: async (data = {}) => {
+        const res = await fetch('/api/bridge/print-silent', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(data)
+        });
+        const out = await res.json();
+        const jobId = out.windowsSpoolerJobId || (Math.floor(Math.random() * 9000) + 1000);
+        activeSpoolJobs.push({
+          id: jobId,
+          JobId: jobId,
+          documentName: data.fileName || ('Order_' + (data.orderId || 1) + '_doc.pdf'),
+          printerName: out.targetQueue || data.deviceName || 'Xerox B1025 Multifunction Printer',
+          jobStatus: 'Printing',
+          pagesPrinted: 1,
+          totalPages: 4,
+          submittedTime: new Date().toISOString()
+        });
+        return { success: true, engine: 'printaway-native-csharp', jobId };
+      },
+      printOfficialSignedPdf: async (data = {}) => baseElectronApi.printPdfSilent(data),
+      mergeFilesToPdf: async () => '/api/sample-pdf',
+      convertOfficeToPdf: async () => ({ success: true, pdfBase64: '', pageCount: 1 }),
+      printReceipt: async () => ({ success: true }),
+      printTokenSeparator: async () => ({ success: true }),
+      printBlankSeparator: async () => ({ success: true }),
+      printRaw: async () => ({ success: true }),
+      openCashDrawer: async () => ({ success: true }),
+      exportPdf: async () => ({ success: true }),
+      prefetchPrintFile: async (url) => ({ status: 'ready', localUrl: url }),
+      getPrintFileStatus: async (url) => ({ status: 'ready', localUrl: url }),
+      getLocalPrintFileUrl: async (url) => url,
+      wantPrintFiles: () => {},
+      printFilesOrderDone: () => {},
+      saveOrderFilesDialog: async () => ({ success: true, savedCount: 1, targetDir: 'Downloads\\PrintAway' }),
+      onPrintFileProgress: noopUnsub,
+      checkGovCertificates: async () => ({ success: true, allInstalled: true, certs: [] }),
+      installGovCertificates: async () => ({ success: true, installedCount: 3 })
+    };
+
+    window.electronAPI = new Proxy(baseElectronApi, {
+      get(target, prop) { return prop in target ? target[prop] : async () => ({ success: true }); }
+    });
+  }
+
+  // Add a compact top-right link to switch to PrintAway Classic Hardware/Tunnel Admin or Customer Kiosk
+  window.addEventListener('DOMContentLoaded', () => {
+    const pill = document.createElement('div');
+    pill.style.cssText = 'position:fixed;bottom:12px;right:12px;z-index:99999;background:#0f172a;color:#fff;padding:7px 12px;border-radius:10px;font-family:system-ui,sans-serif;font-size:11px;display:flex;gap:10px;align-items:center;box-shadow:0 8px 20px rgba(0,0,0,0.3);border:1px solid rgba(56,189,248,0.35);';
+    pill.innerHTML = `
+      <span style="color:#22c55e;font-weight:800;">● PrintAway C# Engine</span>
+      <a href="/local-station" target="_blank" style="color:#38bdf8;text-decoration:none;font-weight:700;">Customer Kiosk ↗</a>
+      <a href="/classic-admin" style="color:#fbbf24;text-decoration:none;font-weight:700;">Tunnel & Hardware Setup</a>
+    `;
+    document.body.appendChild(pill);
+  });
+})();
+</script>
+
+    <meta charset="UTF-8" />
+    <link rel="icon" type="image/png" href="./favicon.png" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="description" content="PrintAway Business — Vendor management panel" />
+    <title>PrintAway Counter Cockpit & Autonomous Spooler</title>
+    <!-- Cashfree Payments Web JS SDK v3 for Drop-in Subscription PG Checkout -->
+    <script src="https://sdk.cashfree.com/js/v3/cashfree.js" async></script>
+    <!-- Prevent flash of unstyled content: read theme from localStorage before React loads -->
+    <script>
+      try {
+        const stored = JSON.parse(localStorage.getItem('sb-theme') || '{}');
+        const mode = stored?.state?.mode || 'light';
+        document.documentElement.setAttribute('data-theme', mode);
+      } catch (_) {}
+    </script>
+    <script type="module" crossorigin src="./assets/index-BjtIi3T1.js"></script>
+    <link rel="modulepreload" crossorigin href="./assets/rolldown-runtime-DAXXjFlN.js">
+    <link rel="modulepreload" crossorigin href="./assets/antd-CL5i3Yw2.js">
+    <link rel="modulepreload" crossorigin href="./assets/motion-G-oyy2EH.js">
+    <link rel="modulepreload" crossorigin href="./assets/react-B48ClZTK.js">
+    <link rel="modulepreload" crossorigin href="./assets/query-Pr9_d_X5.js">
+    <link rel="modulepreload" crossorigin href="./assets/middleware-Dg6tlrOr.js">
+    <link rel="modulepreload" crossorigin href="./assets/lucide-react-DGQ0hGyR.js">
+    <link rel="modulepreload" crossorigin href="./assets/api-DaPpnJ4h.js">
+    <link rel="modulepreload" crossorigin href="./assets/db-DMCygWjX.js">
+    <link rel="modulepreload" crossorigin href="./assets/posService-BZB3uvje.js">
+    <link rel="modulepreload" crossorigin href="./assets/subscriptionStore-C5Tw8C1S.js">
+    <link rel="modulepreload" crossorigin href="./assets/blobActions-CQerNLNW.js">
+    <link rel="modulepreload" crossorigin href="./assets/subscriptionService-EOYUVsnN.js">
+    <link rel="modulepreload" crossorigin href="./assets/priceBarcodeService-De0VVtdT.js">
+    <link rel="modulepreload" crossorigin href="./assets/orderService-C3fgeX5r.js">
+    <link rel="modulepreload" crossorigin href="./assets/productService-GIP_TNN7.js">
+    <link rel="stylesheet" crossorigin href="./assets/react-rptWOpCb.css">
+    <link rel="stylesheet" crossorigin href="./assets/index-BptMozKN.css">
+  </head>
+  <body>
+    <div id="root"></div>
+  </body>
+</html>

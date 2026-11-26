@@ -1,0 +1,1 @@
+import{Ct as e}from"./index-BjtIi3T1.js";var t=`photo_resize`,n=null,r={get(){return n},save(e){n=e},clear(){n=null},sendFiles(e){i=[...i,...e]},takeIncoming(){let e=i;return i=[],e}},i=[];e.onDiscard(e=>{e===`photo_resize`&&r.clear()});export{r as n,t};

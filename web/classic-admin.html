@@ -1,0 +1,2975 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>PrintAway Counter Admin &amp; Hardware Hub</title>
+  <link rel="icon" type="image/svg+xml" href="/assets/favicon.svg" />
+  <link rel="apple-touch-icon" href="/assets/logo.png" />
+  <script src="https://checkout.razorpay.com/v1/checkout.js"></script>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@500;600;700;800&family=JetBrains+Mono:wght@500;700&display=swap" rel="stylesheet">
+  <style>
+    :root {
+      --bg: #f8fafc;
+      --card: #ffffff;
+      --text: #0f172a;
+      --muted: #475569;
+      --border: #cbd5e1;
+      --primary: #1d4ed8;
+      --primary-hover: #1e40af;
+      --success: #15803d;
+      --warn: #b45309;
+      --danger: #b91c1c;
+      --cash-bg: #fef9c3;
+      --cash-border: #eab308;
+      --online-bg: #fefce8;
+      --online-border: #facc15;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.45;
+      padding-bottom: 48px;
+      -webkit-font-smoothing: antialiased;
+    }
+    header {
+      background: #0f172a;
+      color: #fff;
+      padding: 12px 20px;
+      border-bottom: 3px solid #3b82f6;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 10px;
+      position: sticky;
+      top: 0;
+      z-index: 100;
+      box-shadow: 0 4px 12px rgba(15, 23, 42, 0.15);
+    }
+    .brand-wrap { display: flex; align-items: center; gap: 10px; }
+    .brand-logo { width: 36px; height: 36px; border-radius: 50%; background: #F59E0B; padding: 2px; }
+    .brand-title { font-size: 1.15rem; font-weight: 800; letter-spacing: -0.02em; }
+    .brand-title span { color: #60a5fa; }
+    .brand-subtitle { font-size: 0.75rem; color: #94a3b8; font-weight: 500; }
+    .container { max-width: 1280px; margin: 18px auto; padding: 0 16px; }
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 18px;
+      margin-bottom: 16px;
+      box-shadow: 0 1px 3px rgba(0,0,0,0.03);
+    }
+
+    /* Admin Navigation Tabs */
+    .admin-nav-bar {
+      display: flex;
+      gap: 8px;
+      overflow-x: auto;
+      -webkit-overflow-scrolling: touch;
+      padding: 4px 2px 14px 2px;
+      margin-bottom: 16px;
+      border-bottom: 2px solid #e2e8f0;
+      scrollbar-width: none;
+    }
+    .admin-nav-bar::-webkit-scrollbar { display: none; }
+    .nav-tab-btn {
+      background: #ffffff;
+      border: 1.5px solid #cbd5e1;
+      color: #334155;
+      padding: 8px 16px;
+      border-radius: 999px;
+      font-size: 0.85rem;
+      font-weight: 700;
+      cursor: pointer;
+      white-space: nowrap;
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      transition: all 0.15s ease-in-out;
+      flex-shrink: 0;
+    }
+    .nav-tab-btn:hover {
+      border-color: #94a3b8;
+      background: #f8fafc;
+    }
+    .nav-tab-btn.active {
+      background: #1d4ed8;
+      color: #ffffff;
+      border-color: #1d4ed8;
+      box-shadow: 0 3px 10px rgba(29, 78, 216, 0.25);
+    }
+    .nav-tab-badge {
+      background: #ef4444;
+      color: #ffffff;
+      font-size: 0.7rem;
+      font-weight: 800;
+      padding: 2px 7px;
+      border-radius: 999px;
+      line-height: 1;
+    }
+    .nav-tab-btn.active .nav-tab-badge {
+      background: #ffffff;
+      color: #1d4ed8;
+    }
+
+    /* KPI Grid */
+    .kpi-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(165px, 1fr));
+      gap: 12px;
+      margin-bottom: 16px;
+    }
+    .kpi-box {
+      background: #fff;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 14px;
+    }
+    .kpi-label { font-size: 0.75rem; color: var(--muted); font-weight: 700; text-transform: uppercase; letter-spacing: 0.03em; }
+    .kpi-val { font-size: 1.5rem; font-weight: 800; margin-top: 4px; color: #0f172a; }
+
+    /* Buttons */
+    .btn {
+      background: var(--primary);
+      color: #fff;
+      border: none;
+      padding: 8px 14px;
+      border-radius: 7px;
+      font-weight: 700;
+      font-size: 0.84rem;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 5px;
+      text-decoration: none;
+      transition: background 0.15s ease;
+    }
+    .btn:hover { opacity: 0.95; }
+    .btn-success { background: var(--success); }
+    .btn-warn { background: var(--warn); }
+    .btn-danger { background: var(--danger); }
+    .btn-secondary { background: #e2e8f0; color: #0f172a; }
+    .btn-secondary:hover { background: #cbd5e1; }
+
+    input, select {
+      padding: 8px 11px;
+      border: 1.5px solid #cbd5e1;
+      border-radius: 7px;
+      font-size: 0.88rem;
+      font-family: inherit;
+      background: #ffffff;
+      color: #0f172a;
+    }
+    input:focus, select:focus {
+      outline: none;
+      border-color: #2563eb;
+      box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.15);
+    }
+
+    table { width: 100%; border-collapse: collapse; font-size: 0.84rem; }
+    th, td { padding: 10px 8px; border-bottom: 1px solid #e2e8f0; text-align: left; vertical-align: top; }
+    th { background: #f8fafc; font-weight: 700; color: var(--muted); }
+
+    /* Badges */
+    .badge {
+      display: inline-block;
+      padding: 3px 8px;
+      border-radius: 999px;
+      font-size: 0.72rem;
+      font-weight: 700;
+      background: #e2e8f0;
+    }
+    .badge-approval { background: #fef3c7; color: #92400e; border: 1px solid #f59e0b; }
+    .badge-ready { background: #dcfce7; color: #166534; }
+    .badge-spooler { background: #dbeafe; color: #1e40af; }
+    .badge-danger { background: #fee2e2; color: #991b1b; }
+    .badge-color { background: #fce7f3; color: #be185d; border: 1px solid #f472b6; }
+    .badge-bw { background: #f1f5f9; color: #334155; border: 1px solid #cbd5e1; }
+
+    .hidden { display: none !important; }
+    .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+    .grid-3 { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 12px; }
+
+    .alert { padding: 11px 15px; border-radius: 8px; margin-bottom: 14px; font-size: 0.88rem; font-weight: 600; }
+    .alert-error { background: #fee2e2; color: #991b1b; border: 1px solid #fca5a5; }
+    .alert-ok { background: #dcfce7; color: #166534; border: 1px solid #86efac; }
+
+    /* Modal Backdrop */
+    .modal-backdrop {
+      position: fixed;
+      top: 0; left: 0; right: 0; bottom: 0;
+      background: rgba(15, 23, 42, 0.65);
+      backdrop-filter: blur(4px);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      z-index: 1000;
+      padding: 16px;
+    }
+    .modal-card {
+      background: #fff;
+      border-radius: 14px;
+      width: 100%;
+      max-width: 520px;
+      padding: 22px;
+      box-shadow: 0 20px 25px -5px rgba(0,0,0,0.25);
+    }
+
+    /* Mobile Orders Cards View */
+    .mobile-orders-wrap { display: none; }
+    .desktop-table-wrap { display: block; }
+
+    .mobile-order-card {
+      background: #ffffff;
+      border: 1px solid #cbd5e1;
+      border-radius: 12px;
+      padding: 14px;
+      box-shadow: 0 2px 6px rgba(0,0,0,0.04);
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      position: relative;
+    }
+    .moc-top {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 6px;
+    }
+    .moc-code-wrap {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .moc-code {
+      font-size: 1.05rem;
+      font-weight: 800;
+      color: #0f172a;
+    }
+    .moc-shop-badge {
+      background: #f1f5f9;
+      color: #475569;
+      font-size: 0.68rem;
+      font-weight: 700;
+      padding: 2px 6px;
+      border-radius: 6px;
+    }
+    .moc-time {
+      font-size: 0.74rem;
+      color: #64748b;
+      margin-top: -3px;
+    }
+    .moc-customer {
+      font-size: 0.86rem;
+      color: #0f172a;
+      border-bottom: 1px dashed #e2e8f0;
+      padding-bottom: 6px;
+    }
+    .moc-file {
+      display: block;
+      font-size: 0.78rem;
+      color: #475569;
+      word-break: break-all;
+      margin-top: 2px;
+    }
+    .moc-spec {
+      font-size: 0.82rem;
+      color: #1e293b;
+      line-height: 1.4;
+      background: rgba(255, 255, 255, 0.7);
+      padding: 8px 10px;
+      border-radius: 8px;
+      border: 1px solid rgba(0, 0, 0, 0.05);
+    }
+    .moc-pages {
+      font-size: 0.78rem;
+      color: #475569;
+      margin-top: 2px;
+    }
+    .moc-cost {
+      font-size: 0.84rem;
+      margin-top: 3px;
+    }
+    .moc-amount {
+      color: #1d4ed8;
+      font-size: 1.05rem;
+      font-weight: 800;
+    }
+    .moc-queue {
+      font-size: 0.75rem;
+      color: #334155;
+      margin-top: 3px;
+    }
+    .moc-payment {
+      margin-top: 2px;
+    }
+    .moc-pay-id {
+      font-size: 0.72rem;
+      color: #64748b;
+      font-family: monospace;
+      word-break: break-all;
+      margin-top: 2px;
+    }
+    .moc-spooler {
+      font-size: 0.75rem;
+      color: #1e40af;
+      font-weight: 700;
+    }
+    .moc-reject-reason {
+      font-size: 0.75rem;
+      color: #b91c1c;
+      background: #fee2e2;
+      padding: 4px 8px;
+      border-radius: 6px;
+    }
+    .moc-actions {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      margin-top: 6px;
+      border-top: 1px solid rgba(0,0,0,0.06);
+      padding-top: 8px;
+    }
+    .moc-actions .btn {
+      width: 100%;
+      min-height: 42px;
+      font-size: 0.88rem;
+      font-weight: 700;
+      border-radius: 8px;
+    }
+
+    /* Mobile Media Queries */
+    @media (max-width: 768px) {
+      header {
+        padding: 10px 14px;
+      }
+      .brand-title {
+        font-size: 1rem;
+      }
+      .brand-subtitle {
+        display: none;
+      }
+      .desktop-table-wrap {
+        display: none;
+      }
+      .mobile-orders-wrap {
+        display: flex;
+        flex-direction: column;
+        gap: 12px;
+      }
+      .container {
+        padding: 0 10px;
+        margin: 10px auto;
+      }
+      .card {
+        padding: 14px;
+        border-radius: 10px;
+      }
+      .kpi-grid {
+        grid-template-columns: repeat(2, 1fr);
+        gap: 8px;
+      }
+      .kpi-box {
+        padding: 10px;
+      }
+      .kpi-val {
+        font-size: 1.35rem;
+      }
+      .grid-2, .grid-3 {
+        grid-template-columns: 1fr;
+      }
+      input, select, button {
+        font-size: 16px !important;
+      }
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand-wrap">
+      <a href="/" style="text-decoration:none;display:flex;align-items:center;">
+        <img src="/assets/logo.png" class="brand-logo" alt="Logo" onerror="this.src='/assets/logo.svg'" />
+      </a>
+      <div>
+        <div class="brand-title">Print<span>Away</span> Counter Admin</div>
+        <div class="brand-subtitle">Queue: <strong id="lblActiveQueueTop">Xerox B1025 Multifunction Printer (USB001)</strong></div>
+      </div>
+    </div>
+    <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+      <a href="/" style="color:#93c5fd;text-decoration:none;font-size:0.82rem;font-weight:600;">&larr; Customer Portal</a>
+      <a href="/pricing" target="_blank" style="color:#c084fc;text-decoration:none;font-size:0.82rem;font-weight:600;border:1px solid #9333ea;padding:4px 8px;border-radius:6px;">✨ SaaS Plans</a>
+      <a href="#" onclick="switchShopPrompt(); return false;" style="color:#a7f3d0;text-decoration:none;font-size:0.82rem;font-weight:600;border:1px solid #059669;padding:4px 8px;border-radius:6px;">🏪 <span id="lblAdminShopBadge"></span></a>
+      <a href="#" onclick="configureStationUrl(); return false;" style="color:#38bdf8;text-decoration:none;font-size:0.82rem;font-weight:600;border:1px solid #0284c7;padding:4px 8px;border-radius:6px;">⚙️ Tunnel</a>
+      <button id="btnRefreshTop" class="btn btn-secondary hidden" style="padding:4px 9px;font-size:0.78rem;" onclick="loadDashboard()">↻ Refresh</button>
+      <button id="btnLogoutTop" class="btn btn-danger hidden" style="padding:4px 9px;font-size:0.78rem;" onclick="doAdminLogout()">Sign Out</button>
+    </div>
+  </header>
+
+  <div class="container">
+    <div id="adminMsg" class="alert hidden"></div>
+
+    <!-- Admin Login Card -->
+    <div id="loginCard" class="card" style="max-width:440px;margin:30px auto;border-radius:14px;box-shadow:0 8px 24px rgba(15,23,42,0.08);">
+      <div style="text-align:center;margin-bottom:18px;">
+        <div style="width:52px;height:52px;border-radius:50%;background:#fef3c7;display:inline-flex;align-items:center;justify-content:center;font-size:1.6rem;margin-bottom:8px;box-shadow:0 4px 12px rgba(245,158,11,0.25);">
+          🏪
+        </div>
+        <h2 style="font-size:1.3rem;font-weight:800;color:#0f172a;margin-bottom:4px;">Station Staff Sign-In</h2>
+        <p style="font-size:0.82rem;color:var(--muted);max-width:340px;margin:0 auto;">
+          Select your stationery store and sign in with your counter password.
+        </p>
+      </div>
+
+      <!-- Station / Shop Selector -->
+      <div style="margin-bottom:12px;">
+        <label style="display:block;font-size:0.8rem;font-weight:700;color:#334155;margin-bottom:5px;">
+          🏪 Choose Stationery Store
+        </label>
+        <select id="loginShopSelect" onchange="onLoginShopSelected()" style="width:100%;font-size:0.92rem;font-weight:600;padding:9px 12px;border-radius:8px;">
+          <option value="__custom__" selected>✏️ Enter your Shop ID...</option>
+        </select>
+      </div>
+
+      <!-- Custom Shop ID Field (revealed if chosen) -->
+      <div id="wrapCustomShopId" style="margin-bottom:12px;">
+        <label style="display:block;font-size:0.78rem;font-weight:600;color:#475569;margin-bottom:4px;">Custom Shop Slug / ID</label>
+        <input type="text" id="loginCustomShopId" placeholder="e.g. shop-02, north-counter" style="width:100%;" oninput="onCustomShopInput(this.value)" />
+      </div>
+
+      <div style="margin-bottom:12px;">
+        <label style="display:block;font-size:0.8rem;font-weight:700;color:#334155;margin-bottom:5px;">Staff Username</label>
+        <input type="text" id="loginUser" value="" placeholder="Your Shop ID (or staff username)" autocomplete="username" style="width:100%;" />
+      </div>
+
+      <div style="margin-bottom:16px;">
+        <label style="display:block;font-size:0.8rem;font-weight:700;color:#334155;margin-bottom:5px;">Password</label>
+        <input type="password" id="loginPass" placeholder="Enter counter password" autocomplete="current-password" style="width:100%;" />
+      </div>
+
+      <button class="btn" id="btnAdminSignIn" style="width:100%;padding:11px;font-size:0.92rem;font-weight:700;border-radius:8px;" onclick="doAdminLogin()">
+        Sign In to Admin Dashboard &rarr;
+      </button>
+    </div>
+
+    <!-- Authenticated Dashboard Content -->
+    <div id="dashboardContent" class="hidden">
+      <!-- Navigation Tabs -->
+      <nav class="admin-nav-bar">
+        <button class="nav-tab-btn active" id="tabBtnOrders" onclick="switchAdminTab('orders')">
+          <span>📋 Live Orders</span>
+          <span class="nav-tab-badge" id="tabBadgeOrders">0</span>
+        </button>
+        <button class="nav-tab-btn" id="tabBtnLedger" onclick="switchAdminTab('ledger')">
+          <span>📊 Daily Ledger</span>
+        </button>
+        <button class="nav-tab-btn" id="tabBtnHardware" onclick="switchAdminTab('hardware')">
+          <span>🖨️ Hardware &amp; Rates</span>
+        </button>
+        <button class="nav-tab-btn" id="tabBtnSettings" onclick="switchAdminTab('settings')">
+          <span>⚙️ Store &amp; Tunnel</span>
+        </button>
+      </nav>
+
+      <!-- SaaS Freemium Daily Quota Banner -->
+      <div id="saasQuotaBanner" style="background:#f8fafc;border:1px solid #e2e8f0;border-radius:10px;padding:10px 14px;margin-bottom:14px;display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;">
+        <div style="display:flex;align-items:center;gap:10px;">
+          <div style="width:32px;height:32px;border-radius:8px;background:#e0e7ff;color:#4f46e5;display:flex;align-items:center;justify-content:center;font-weight:bold;font-size:1rem;">
+            📊
+          </div>
+          <div>
+            <div style="font-weight:700;font-size:0.88rem;display:flex;align-items:center;gap:8px;">
+              <span id="saasPlanTitle">Daily Printing Quota: 0 / 10 Pages (Free Tier)</span>
+              <span id="saasTierBadge" style="font-size:0.68rem;padding:2px 7px;border-radius:999px;background:#e0e7ff;color:#4338ca;font-weight:700;">FREE</span>
+            </div>
+            <div style="font-size:0.75rem;color:var(--muted);margin-top:2px;" id="saasQuotaSub">
+              Resets every midnight at 00:00 IST. Soft grace buffer active.
+            </div>
+          </div>
+        </div>
+        <div>
+          <button class="btn" id="btnUpgradeProTop" style="background:linear-gradient(135deg,#4f46e5,#7c3aed);color:#fff;font-size:0.78rem;padding:5px 12px;border:none;border-radius:6px;cursor:pointer;font-weight:700;" onclick="openProUpgradeModal()">
+            ⚡ Upgrade to Pro (₹149/mo)
+          </button>
+        </div>
+      </div>
+
+      <!-- ==========================================
+           TAB 1: LIVE ORDERS & APPROVAL GATE
+           ========================================== -->
+      <div id="tabSectionOrders" class="tab-section">
+        <!-- Live Hardware Queue Dispatch Routing Bar -->
+        <div class="card" style="background:#f8fafc;border:1px solid #cbd5e1;padding:12px 18px;margin-bottom:14px;border-left:5px solid #4f46e5;display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:12px;">
+          <div style="display:flex;align-items:center;gap:10px;">
+            <span style="font-size:1.4rem;">🖨️</span>
+            <div>
+              <div style="font-weight:800;font-size:0.92rem;color:#0f172a;">Live Hardware Queue Dispatch Routing</div>
+              <div style="font-size:0.75rem;color:var(--muted);margin-top:1px;">Assign active physical printers for B&amp;W jobs vs Color jobs in real-time.</div>
+            </div>
+          </div>
+
+          <div style="display:flex;gap:12px;align-items:center;flex-wrap:wrap;">
+            <!-- Dedicated B&W Machine -->
+            <div style="display:flex;align-items:center;gap:6px;background:#fff;border:1.5px solid #64748b;border-radius:8px;padding:4px 10px;">
+              <span class="badge badge-bw" style="font-size:0.72rem;">🖤 B&amp;W Machine</span>
+              <select id="selLiveBwQueue" onchange="quickUpdatePrinterQueues()" style="border:none;background:transparent;font-size:0.82rem;font-weight:700;color:#0f172a;cursor:pointer;outline:none;">
+                <option value="">Detecting printers...</option>
+              </select>
+            </div>
+
+            <!-- Dedicated Color Machine -->
+            <div style="display:flex;align-items:center;gap:6px;background:#fff;border:1.5px solid #a855f7;border-radius:8px;padding:4px 10px;">
+              <span class="badge badge-color" style="font-size:0.72rem;">🎨 Color Machine</span>
+              <select id="selLiveColorQueue" onchange="quickUpdatePrinterQueues()" style="border:none;background:transparent;font-size:0.82rem;font-weight:700;color:#0f172a;cursor:pointer;outline:none;">
+                <option value="">Detecting printers...</option>
+              </select>
+            </div>
+
+            <span id="lblLiveQueueSaveStatus" style="font-size:0.78rem;color:#15803d;font-weight:700;"></span>
+          </div>
+        </div>
+
+        <!-- Counter Quick Upload: Multi-File Upload, Instant Preview & Batch Print -->
+        <div class="card" id="counterMultiUploadCard" style="border-left:5px solid #10b981;background:#f8fafc;margin-bottom:14px;">
+          <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;">
+            <div>
+              <h3 style="font-size:1rem;color:#0f172a;margin:0;display:flex;align-items:center;gap:6px;">
+                ⚡ Counter Quick Upload &amp; File Preview (Multiple Files)
+              </h3>
+              <p style="font-size:0.76rem;color:var(--muted);margin:2px 0 0;">
+                Drop or select multiple PDFs, photos, Word (.docx/.doc/.rtf), or text files at once (up to 500 pages / 50 MB each). Preview &amp; print in batch!
+              </p>
+            </div>
+            <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+              <input type="file" id="adminMultiFileInput" multiple
+                accept=".pdf,application/pdf,image/*,.png,.jpg,.jpeg,.webp,.bmp,.docx,.doc,.rtf,.odt,.html,.htm,.txt,.csv,.md"
+                style="display:none;" onchange="handleAdminMultiFiles(this.files); try{this.value='';}catch(e){}" />
+              <button type="button" class="btn btn-primary" onclick="document.getElementById('adminMultiFileInput').click()" style="background:#059669;border-color:#059669;">
+                📂 Select Multiple Files
+              </button>
+              <button type="button" class="btn btn-secondary hidden" id="btnClearBatchQueue" onclick="clearAdminBatchQueue()" style="font-size:0.78rem;">
+                Clear List
+              </button>
+            </div>
+          </div>
+
+          <div id="adminDropZone"
+            ondragover="event.preventDefault(); this.style.borderColor='#059669'; this.style.background='#ecfdf5';"
+            ondragleave="this.style.borderColor='#94a3b8'; this.style.background='#ffffff';"
+            ondrop="event.preventDefault(); this.style.borderColor='#94a3b8'; this.style.background='#ffffff'; handleAdminMultiFiles(event.dataTransfer.files);"
+            onclick="document.getElementById('adminMultiFileInput').click()"
+            style="margin-top:10px;border:2px dashed #94a3b8;border-radius:10px;padding:12px;text-align:center;background:#ffffff;cursor:pointer;font-size:0.82rem;color:#475569;transition:all 0.15s;">
+            📄 Drag &amp; drop multiple files here or click to browse (supports chunked local transfer)
+          </div>
+
+          <div id="adminBatchContainer" class="hidden" style="margin-top:12px;">
+            <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:flex-end;background:#ffffff;border:1px solid #cbd5e1;border-radius:8px;padding:10px;margin-bottom:10px;">
+              <div>
+                <label style="font-size:0.72rem;font-weight:700;display:block;color:#334155;">Customer Name</label>
+                <input type="text" id="batchCustomerName" value="Walk-in Counter" style="padding:5px 8px;font-size:0.8rem;width:150px;" />
+              </div>
+              <div>
+                <label style="font-size:0.72rem;font-weight:700;display:block;color:#334155;">Color Mode</label>
+                <select id="batchColorMode" style="padding:5px 8px;font-size:0.8rem;">
+                  <option value="bw">⚫ B&amp;W</option>
+                  <option value="color">🎨 Color</option>
+                </select>
+              </div>
+              <div>
+                <label style="font-size:0.72rem;font-weight:700;display:block;color:#334155;">Duplex</label>
+                <select id="batchDuplexMode" style="padding:5px 8px;font-size:0.8rem;">
+                  <option value="OneSided">Simplex (1-Sided)</option>
+                  <option value="TwoSidedLongEdge">Duplex (Long Edge)</option>
+                  <option value="TwoSidedShortEdge">Duplex (Short Edge)</option>
+                </select>
+              </div>
+              <div>
+                <label style="font-size:0.72rem;font-weight:700;display:block;color:#334155;">Copies</label>
+                <input type="number" id="batchCopies" min="1" max="50" value="1" style="padding:5px 8px;font-size:0.8rem;width:70px;" />
+              </div>
+              <label style="display:flex;align-items:center;gap:5px;font-size:0.78rem;font-weight:600;color:#0f172a;padding-bottom:6px;cursor:pointer;">
+                <input type="checkbox" id="chkBatchAutoApprove" checked /> Auto-Approve &amp; Print Now
+              </label>
+              <button type="button" class="btn btn-success" id="btnPrintAllBatch" onclick="submitAdminBatchPrint()" style="margin-left:auto;">
+                🖨️ Queue &amp; Print All Ready Files
+              </button>
+            </div>
+            <div id="adminBatchList" style="display:flex;flex-direction:column;gap:6px;"></div>
+          </div>
+        </div>
+
+        <div class="card" id="ordersCard">
+          <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;margin-bottom:12px;">
+            <div>
+              <h3 style="font-size:1.05rem;">Orders &amp; Mandatory Admin Approval Gate</h3>
+              <p style="font-size:0.78rem;color:var(--muted);margin-top:2px;" id="lblOrdersScopeNote">Showing orders matching current filter.</p>
+            </div>
+            <div style="display:flex;gap:8px;flex-wrap:wrap;">
+              <select id="filterState" onchange="loadDashboard()">
+                <option value="all">All Order States</option>
+                <option value="paid_awaiting_approval">Paid — Awaiting Admin Approval</option>
+                <option value="queued">Queued for Worker</option>
+                <option value="submitted_to_spooler">Submitted to Windows Spooler</option>
+                <option value="ready_for_pickup">Ready for Counter Pickup</option>
+                <option value="reconciliation_required">Reconciliation Required</option>
+                <option value="on_hold">On Hold</option>
+                <option value="collected">Collected</option>
+                <option value="refunded">Rejected / Refunded</option>
+              </select>
+              <input type="text" id="searchBox" placeholder="Search Order / File..." onkeyup="if(event.key==='Enter') loadDashboard()" />
+              <button class="btn btn-secondary" onclick="loadDashboard()">Filter</button>
+            </div>
+          </div>
+
+          <!-- Order Category Legend Bar -->
+          <div style="display:flex;gap:14px;align-items:center;flex-wrap:wrap;margin-bottom:12px;font-size:0.78rem;background:#f8fafc;padding:8px 14px;border-radius:8px;border:1px solid #e2e8f0;">
+            <span style="font-weight:700;color:#334155;">Row Highlights:</span>
+            <span style="display:inline-flex;align-items:center;gap:6px;">
+              <span style="width:14px;height:14px;background:#fef9c3;border:2px solid #eab308;border-radius:3px;"></span>
+              <strong>Cash at Counter</strong> (Collect Cash &amp; Approve)
+            </span>
+            <span style="display:inline-flex;align-items:center;gap:6px;">
+              <span style="width:14px;height:14px;background:#fefce8;border:2px solid #facc15;border-radius:3px;"></span>
+              <strong>Paid Online</strong> (Razorpay Verified — Ready to Approve)
+            </span>
+            <span style="display:inline-flex;align-items:center;gap:6px;">
+              <span style="width:14px;height:14px;background:#eff6ff;border:2px solid #3b82f6;border-radius:3px;"></span>
+              Printing Queue
+            </span>
+            <span style="display:inline-flex;align-items:center;gap:6px;">
+              <span style="width:14px;height:14px;background:#f0fdf4;border:2px solid #22c55e;border-radius:3px;"></span>
+              Ready on Tray
+            </span>
+          </div>
+
+          <!-- Desktop Table View -->
+          <div class="desktop-table-wrap" style="overflow-x:auto;">
+            <table>
+              <thead>
+                <tr>
+                  <th>Order / Time (IST)</th>
+                  <th>Customer &amp; Metadata</th>
+                  <th>Print Spec &amp; Layout</th>
+                  <th>Payment</th>
+                  <th>Current State &amp; Spooler</th>
+                  <th>Staff / Admin Actions</th>
+                </tr>
+              </thead>
+              <tbody id="ordersTableBody"></tbody>
+            </table>
+          </div>
+
+          <!-- Mobile Cards View -->
+          <div class="mobile-orders-wrap" id="ordersCardsMobile"></div>
+        </div>
+      </div>
+
+      <!-- ==========================================
+           TAB 2: DAILY LEDGER & KPIS
+           ========================================== -->
+      <div id="tabSectionLedger" class="tab-section hidden">
+        <!-- Date Period & Day-Wise Filter Bar -->
+        <div class="card" style="margin-bottom:14px;padding:12px 16px;background:#f8fafc;border:1px solid #e2e8f0;display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:12px;">
+          <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+            <div style="font-size:0.85rem;font-weight:700;color:#0f172a;display:flex;align-items:center;gap:6px;">
+              <span>📅 Date Filter (IST):</span>
+            </div>
+            <div style="display:flex;gap:6px;flex-wrap:wrap;" id="periodBtnGroup">
+              <button class="btn btn-primary" id="btnPeriodToday" onclick="setPeriodFilter('today')" style="padding:5px 12px;font-size:0.8rem;">📅 Today</button>
+              <button class="btn btn-secondary" id="btnPeriodYesterday" onclick="setPeriodFilter('yesterday')" style="padding:5px 12px;font-size:0.8rem;">Yesterday</button>
+              <button class="btn btn-secondary" id="btnPeriod7Days" onclick="setPeriodFilter('last7days')" style="padding:5px 12px;font-size:0.8rem;">Last 7 Days</button>
+              <button class="btn btn-secondary" id="btnPeriodAll" onclick="setPeriodFilter('all')" style="padding:5px 12px;font-size:0.8rem;">All Time</button>
+            </div>
+            <div style="display:flex;align-items:center;gap:6px;">
+              <span style="font-size:0.75rem;color:var(--muted);font-weight:600;">Specific:</span>
+              <input type="date" id="inpSpecificDate" onchange="setCustomDateFilter(this.value)" style="padding:4px 8px;font-size:0.8rem;" />
+            </div>
+          </div>
+
+          <div style="display:flex;align-items:center;gap:8px;">
+            <span class="badge" id="lblPeriodScopeBadge" style="background:#e0e7ff;color:#4338ca;font-weight:700;padding:4px 10px;font-size:0.8rem;">
+              Viewing: Today (IST)
+            </span>
+            <span class="badge" id="lblActiveShopFilterBadge" style="background:#f1f5f9;color:#334155;font-weight:700;padding:4px 10px;font-size:0.8rem;">
+              🏪 Station: <span id="lblActiveShopSlug"></span>
+            </span>
+          </div>
+        </div>
+
+        <!-- KPI Row -->
+        <div class="kpi-grid">
+          <div class="kpi-box" style="border-left:4px solid #f59e0b;">
+            <div class="kpi-label">Awaiting Admin Approval</div>
+            <div class="kpi-val" id="kpiApproval">0</div>
+            <div style="font-size:0.7rem;color:var(--muted);margin-top:2px;" id="kpiSubApproval">For selected period</div>
+          </div>
+          <div class="kpi-box" style="border-left:4px solid #3b82f6;">
+            <div class="kpi-label">Active Print / Spooler</div>
+            <div class="kpi-val" id="kpiActiveQueue">0</div>
+            <div style="font-size:0.7rem;color:var(--muted);margin-top:2px;" id="kpiSubActive">In spooler / printing</div>
+          </div>
+          <div class="kpi-box" style="border-left:4px solid #16a34a;">
+            <div class="kpi-label">Ready for Counter Pickup</div>
+            <div class="kpi-val" id="kpiReady">0</div>
+            <div style="font-size:0.7rem;color:var(--muted);margin-top:2px;" id="kpiSubReady">Printed &amp; awaiting customer</div>
+          </div>
+          <div class="kpi-box">
+            <div class="kpi-label">Collected (PDF Purged)</div>
+            <div class="kpi-val" id="kpiCollected">0</div>
+            <div style="font-size:0.7rem;color:var(--muted);margin-top:2px;" id="kpiSubCollected">Handed over to customer</div>
+          </div>
+          <div class="kpi-box">
+            <div class="kpi-label">Verified Revenue</div>
+            <div class="kpi-val">₹<span id="kpiRevenue">0.00</span></div>
+            <div style="font-size:0.7rem;color:var(--muted);margin-top:2px;" id="kpiSubRevenue">Selected period revenue</div>
+          </div>
+          <div class="kpi-box">
+            <div class="kpi-label">Printed Sides / Sheets</div>
+            <div class="kpi-val"><span id="kpiSides">0</span> / <span id="kpiSheets">0</span></div>
+            <div style="font-size:0.7rem;color:var(--muted);margin-top:2px;" id="kpiSubSides">Sides / Physical paper</div>
+          </div>
+        </div>
+
+        <!-- Day-Wise Counter Breakdown & Historical Audit Card -->
+        <div class="card">
+          <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;margin-bottom:10px;">
+            <div>
+              <h3 style="font-size:1.05rem;display:flex;align-items:center;gap:6px;">
+                <span>📊 Day-Wise Prints Performance &amp; Counter Ledger</span>
+                <span class="badge" style="background:#e0f2fe;color:#0369a1;font-size:0.72rem;">IST Daily Breakdown</span>
+              </h3>
+              <p style="font-size:0.78rem;color:var(--muted);margin-top:2px;">Individual day records for this shop station. Click "View Day" to inspect orders.</p>
+            </div>
+            <button class="btn btn-secondary" onclick="loadDashboard()" style="font-size:0.78rem;padding:4px 10px;">
+              ↻ Refresh Ledger
+            </button>
+          </div>
+
+          <div style="overflow-x:auto;">
+            <table style="width:100%;font-size:0.82rem;">
+              <thead>
+                <tr style="background:#f8fafc;">
+                  <th>Date (IST)</th>
+                  <th>Total Orders</th>
+                  <th>Completed / Pending</th>
+                  <th>B&amp;W Sides</th>
+                  <th>Color Sides</th>
+                  <th>Total Sides / Sheets</th>
+                  <th>Daily Revenue (₹)</th>
+                  <th style="text-align:right;">Action</th>
+                </tr>
+              </thead>
+              <tbody id="dailyBreakdownBody">
+                <tr><td colspan="8" style="text-align:center;color:var(--muted);padding:14px;">Loading day-wise ledger...</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+
+      <!-- ==========================================
+           TAB 3: HARDWARE & PRICING MATRIX
+           ========================================== -->
+      <div id="tabSectionHardware" class="tab-section hidden">
+        <!-- 1-Click Blank Test Page Card -->
+        <div class="card" style="border-left:5px solid #2563eb;background:#eff6ff;">
+          <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;">
+            <div>
+              <h3 style="font-size:1rem;color:#1e40af;margin-bottom:2px;">🖨️ Windows Spooler Hardware Diagnostic</h3>
+              <p style="font-size:0.8rem;color:#3b82f6;">Dispatch 1 blank test page directly to the connected Xerox printer queue to verify hardware connectivity.</p>
+            </div>
+            <button class="btn btn-primary" id="btnTestBlank" onclick="printBlankTestPage()" style="padding:10px 18px;font-size:0.9rem;">
+              🖨️ Print 1 Blank Test Page
+            </button>
+          </div>
+        </div>
+
+        <div class="grid-2">
+          <!-- Printer Hardware & Capability Controls -->
+          <div class="card">
+            <h3 style="font-size:1rem;margin-bottom:10px;">Printer Hardware &amp; Queue Controls</h3>
+
+            <div style="background:#f8fafc;border:1px solid #cbd5e1;border-radius:8px;padding:10px 12px;margin-bottom:12px;display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;">
+              <div>
+                <div style="font-size:0.75rem;font-weight:700;color:#1e40af;text-transform:uppercase;">Worker Print Dispatch Mode</div>
+                <div style="font-size:0.9rem;font-weight:800;color:#15803d;" id="lblDispatchModeText">● LIVE PHYSICAL PRINT</div>
+              </div>
+              <div style="display:flex;gap:6px;">
+                <button class="btn btn-success" id="btnSetPhysical" style="font-size:0.78rem;" onclick="setDispatchMode('physical')">● Live Physical</button>
+                <button class="btn btn-secondary" id="btnSetSimulation" style="font-size:0.78rem;" onclick="setDispatchMode('simulation')">Simulation</button>
+              </div>
+            </div>
+
+            <div style="margin-bottom:12px;">
+              <label style="font-size:0.8rem;font-weight:700;">Target Windows Print Queue</label>
+              <div style="display:flex;gap:8px;margin-top:4px;">
+                <select id="selQueueSwitch" style="flex:1;"></select>
+                <button class="btn btn-secondary" onclick="saveTargetQueueSelection()">Set Primary</button>
+              </div>
+            </div>
+
+            <div style="margin-bottom:12px;background:#f8fafc;border:1px solid #cbd5e1;border-radius:8px;padding:10px;">
+              <div style="font-size:0.78rem;font-weight:700;color:#0f172a;margin-bottom:6px;">🖨️ Multi-Printer Smart Auto-Routing (B&amp;W vs Color Fleet)</div>
+              <div class="grid-2" style="gap:8px;">
+                <div>
+                  <label style="font-size:0.74rem;font-weight:600;">⚫ Dedicated B&amp;W Printer</label>
+                  <select id="selBwQueueSwitch" style="width:100%;font-size:0.8rem;margin-top:2px;"><option value="">(Use Primary Queue)</option></select>
+                </div>
+                <div>
+                  <label style="font-size:0.74rem;font-weight:600;">🎨 Dedicated Color Printer</label>
+                  <select id="selColorQueueSwitch" style="width:100%;font-size:0.8rem;margin-top:2px;"><option value="">(Use Primary Queue)</option></select>
+                </div>
+              </div>
+            </div>
+
+            <div style="margin-bottom:12px;display:grid;grid-template-columns:1fr 1fr;gap:10px;">
+              <label style="display:flex;align-items:center;gap:6px;cursor:pointer;font-size:0.82rem;font-weight:600;">
+                <input type="checkbox" id="chkSupportsColor" />
+                <span>Allow Color (🎨)</span>
+              </label>
+              <label style="display:flex;align-items:center;gap:6px;cursor:pointer;font-size:0.82rem;font-weight:600;">
+                <input type="checkbox" id="chkSupportsDuplex" />
+                <span>Allow Duplex / 2-Sided</span>
+              </label>
+              <label style="display:flex;align-items:center;gap:6px;cursor:pointer;font-size:0.82rem;font-weight:600;">
+                <input type="checkbox" id="chkSupportsPageRange" checked />
+                <span>Allow Page Range</span>
+              </label>
+              <div>
+                <label style="font-size:0.75rem;font-weight:600;margin-bottom:2px;display:block;">Allowed Papers</label>
+                <input type="text" id="inpAllowedPapers" value="A4,Legal,Letter" style="width:100%;" />
+              </div>
+            </div>
+
+            <div style="margin-bottom:12px;">
+              <button class="btn" onclick="saveHardwareCapabilities()">Save Printer Capabilities</button>
+            </div>
+
+            <p style="font-size:0.8rem;color:var(--muted);margin-bottom:8px;">
+              Status: <strong id="lblStationStatus"></strong> | Free Disk: <strong id="lblFreeDisk"></strong> MB
+            </p>
+            <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px;">
+              <button class="btn btn-warn" style="font-size:0.78rem;" onclick="updateControls({intakePaused:true, pauseReason:'Counter busy / paper reload'})">Pause Intake</button>
+              <button class="btn btn-success" style="font-size:0.78rem;" onclick="updateControls({intakePaused:false, pauseReason:''})">Resume Intake</button>
+              <button class="btn btn-danger" style="font-size:0.78rem;" onclick="updateControls({printerReady:false, pauseReason:'Paper Jam / Out of Paper on Xerox B1025'})">Report Jam</button>
+              <button class="btn btn-secondary" style="font-size:0.78rem;" onclick="updateControls({printerReady:true, pauseReason:''})">Clear Alert</button>
+            </div>
+
+            <div style="border-top:1px solid #e2e8f0;padding-top:10px;margin-top:8px;">
+              <button class="btn btn-secondary" style="font-size:0.78rem;" onclick="loadLiveWindowsQueues()">Inspect Live Windows Print Queues (WMI)</button>
+              <div id="liveQueuesBox" style="margin-top:8px;font-size:0.8rem;"></div>
+            </div>
+          </div>
+
+          <!-- Dynamic Pricing Configuration -->
+          <div class="card">
+            <h3 style="font-size:1rem;margin-bottom:10px;">Pricing Configuration (B&amp;W &amp; Color)</h3>
+            <p style="font-size:0.8rem;color:var(--muted);margin-bottom:10px;">
+              Active Rule Version: <strong id="lblPriceVer">v1</strong> (Changing prices never alters past confirmed orders).
+            </p>
+            <div class="grid-2" style="gap:10px;margin-bottom:10px;">
+              <div>
+                <label style="font-size:0.78rem;font-weight:600;">⚫ B&amp;W Simplex (₹ / side)</label>
+                <input type="number" step="0.5" id="inpSimplexRate" value="2.00" style="width:100%;margin-top:2px;" />
+              </div>
+              <div>
+                <label style="font-size:0.78rem;font-weight:600;">⚫ B&amp;W Duplex (₹ / side)</label>
+                <input type="number" step="0.5" id="inpDuplexRate" value="1.50" style="width:100%;margin-top:2px;" />
+              </div>
+              <div>
+                <label style="font-size:0.78rem;font-weight:600;">🎨 Color Simplex (₹ / side)</label>
+                <input type="number" step="0.5" id="inpColorSimplexRate" value="10.00" style="width:100%;margin-top:2px;" />
+              </div>
+              <div>
+                <label style="font-size:0.78rem;font-weight:600;">🎨 Color Duplex (₹ / side)</label>
+                <input type="number" step="0.5" id="inpColorDuplexRate" value="8.00" style="width:100%;margin-top:2px;" />
+              </div>
+              <div>
+                <label style="font-size:0.78rem;font-weight:600;">Minimum Order Charge (₹)</label>
+                <input type="number" step="1" id="inpMinOrder" value="2.00" style="width:100%;margin-top:2px;" />
+              </div>
+              <div>
+                <label style="font-size:0.78rem;font-weight:600;">Tax (%)</label>
+                <input type="number" step="0.5" id="inpTax" value="0" style="width:100%;margin-top:2px;" />
+              </div>
+            </div>
+            <button class="btn" onclick="saveNewPricingRule()">Publish New Price Rule Version</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- ==========================================
+           TAB 4: STORE IDENTITY, PASSWORD & TUNNEL
+           ========================================== -->
+      <div id="tabSectionSettings" class="tab-section hidden">
+        <!-- Standalone Station Package Download Card -->
+        <div class="card" style="border-left:5px solid #2563eb;background:#eff6ff;margin-bottom:14px;">
+          <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:12px;">
+            <div>
+              <h3 style="font-size:1.02rem;color:#1e40af;margin-bottom:3px;display:flex;align-items:center;gap:6px;">
+                <span>📦 Standalone Counter Station Package (Zero Source Code)</span>
+              </h3>
+              <p style="font-size:0.8rem;color:#1e40af;max-width:680px;line-height:1.4;">
+                Deploying PrintAway on a new counter PC? Download the secure, pre-compiled distribution ZIP. Zero C# source code, zero SDK dependencies — includes 1-click printer setup wizard and boot auto-start.
+              </p>
+            </div>
+            <a href="/downloads/PrintAway-Station-Setup.zip" download="PrintAway-Station-Setup.zip" class="btn btn-primary" style="padding:10px 18px;font-size:0.88rem;text-decoration:none;display:inline-flex;align-items:center;gap:8px;">
+              <span>⬇️ Download Setup (.zip)</span>
+            </a>
+          </div>
+        </div>
+
+        <div class="grid-2">
+          <!-- Multi-Shop Identity Card -->
+          <div class="card">
+            <h3 style="font-size:1rem;margin-bottom:10px;">🏪 Multi-Shop Franchise Identity</h3>
+            <div class="grid-2" style="gap:8px;margin-bottom:10px;">
+              <div>
+                <label style="font-size:0.74rem;font-weight:600;">Shop ID / QR Slug</label>
+                <input type="text" id="inpShopId" value="" style="width:100%;margin-top:2px;" />
+              </div>
+              <div>
+                <label style="font-size:0.74rem;font-weight:600;">Shop Display Name</label>
+                <input type="text" id="inpShopName" value="" style="width:100%;margin-top:2px;" />
+              </div>
+            </div>
+            <button class="btn btn-secondary" onclick="saveHardwareCapabilities()">Update Shop Identity</button>
+            <div style="font-size:0.78rem;color:#0369a1;margin-top:10px;background:#e0f2fe;padding:8px 10px;border-radius:6px;">
+              Permanent Customer QR URL: <strong id="lblShopQrUrl"></strong>
+            </div>
+          </div>
+
+          <!-- Store Counter Password Management -->
+          <div class="card" style="border-left:4px solid #10b981;">
+            <h3 style="font-size:1rem;margin-bottom:6px;">🔐 Store Counter Password</h3>
+            <p style="font-size:0.78rem;color:var(--muted);margin-bottom:10px;">
+              Shopkeepers can update their store counter sign-in password anytime.
+            </p>
+            <div style="margin-bottom:8px;">
+              <label style="font-size:0.74rem;font-weight:600;">Current Password</label>
+              <input type="password" id="inpCurPass" placeholder="Enter current password" style="width:100%;margin-top:2px;" />
+            </div>
+            <div class="grid-2" style="gap:8px;margin-bottom:10px;">
+              <div>
+                <label style="font-size:0.74rem;font-weight:600;">New Password</label>
+                <input type="password" id="inpNewPass" placeholder="Min 6 characters" style="width:100%;margin-top:2px;" />
+              </div>
+              <div>
+                <label style="font-size:0.74rem;font-weight:600;">Confirm New Password</label>
+                <input type="password" id="inpConfPass" placeholder="Re-type new password" style="width:100%;margin-top:2px;" />
+              </div>
+            </div>
+            <button class="btn btn-success" onclick="submitChangePassword()">Update Store Password</button>
+          </div>
+        </div>
+
+        <!-- Payment Gateway (Live Mode) & Store Settlement Configuration -->
+        <div class="card" style="margin-top:4px;">
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;flex-wrap:wrap;gap:6px;">
+            <h3 style="font-size:0.96rem;margin:0;">💳 Razorpay Live Mode &amp; Store Settlement</h3>
+            <span id="lblRazorpayModeBadge" class="badge" style="background:#fef3c7;color:#92400e;font-weight:800;">TEST MODE</span>
+          </div>
+          <p style="font-size:0.76rem;color:var(--muted);margin-bottom:10px;line-height:1.45;">
+            <strong>How Multi-Store Settlement Works:</strong><br/>
+            • <strong>Option 1 (Direct Store Bank Settlement — 0% Split):</strong> Paste this store's own <code>rzp_live_...</code> Key ID &amp; Secret. 100% of online payments settle directly to this store's bank account (T+1).<br/>
+            • <strong>Option 2 (Central Platform + Razorpay Route):</strong> Use central platform keys and enter this store's Razorpay Linked Account ID (<code>acc_...</code>) below — PrintAway automatically splits &amp; routes order payments to this store!
+          </p>
+          <div class="grid-2" style="gap:8px;margin-bottom:10px;">
+            <div>
+              <label style="font-size:0.74rem;font-weight:600;">Razorpay Key ID (Live or Test)</label>
+              <input type="text" id="inpRzpKeyId" placeholder="rzp_live_xxxxxxxxxxxxxx" style="width:100%;font-family:monospace;font-size:0.78rem;" />
+            </div>
+            <div>
+              <label style="font-size:0.74rem;font-weight:600;">Razorpay Key Secret</label>
+              <input type="password" id="inpRzpKeySecret" placeholder="Enter new secret or leave as ••••" style="width:100%;font-family:monospace;font-size:0.78rem;" />
+            </div>
+            <div>
+              <label style="font-size:0.74rem;font-weight:600;">Store Linked Account ID (Razorpay Route)</label>
+              <input type="text" id="inpRzpLinkedAcc" placeholder="Optional: acc_xxxxxxxxxxxxxx" style="width:100%;font-family:monospace;font-size:0.78rem;" />
+            </div>
+            <div>
+              <label style="font-size:0.74rem;font-weight:600;">Store Direct UPI ID (VPA)</label>
+              <input type="text" id="inpShopUpiVpa" placeholder="e.g. yourshop@okaxis" style="width:100%;font-family:monospace;font-size:0.78rem;" />
+            </div>
+          </div>
+          <button class="btn btn-success" style="font-size:0.8rem;" onclick="savePaymentSettlementConfig()">💾 Save Payment &amp; Settlement Config</button>
+        </div>
+
+        <!-- Immutable UTC Audit Log -->
+        <div class="card">
+          <h3 style="font-size:1rem;margin-bottom:10px;">Immutable UTC Audit &amp; Worker Event Trail</h3>
+          <div style="max-height:240px;overflow-y:auto;">
+            <table>
+              <thead>
+                <tr>
+                  <th>UTC Timestamp</th>
+                  <th>Order ID</th>
+                  <th>Actor</th>
+                  <th>Event</th>
+                  <th>Transition</th>
+                  <th>Details</th>
+                </tr>
+              </thead>
+              <tbody id="auditTableBody"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: Admin Override Print Settings -->
+  <div id="modalOverride" class="modal-backdrop hidden">
+    <div class="modal-card">
+      <h3 style="font-size:1.1rem;margin-bottom:6px;">Override Print Settings for Order <span id="lblOvOrderCode"></span></h3>
+      <p style="font-size:0.82rem;color:var(--muted);margin-bottom:14px;">
+        Adjust print parameters at the counter before approving and dispatching to the Xerox B1025 printer.
+      </p>
+      <input type="hidden" id="inpOvOrderId" />
+      <div class="grid-2" style="gap:10px;margin-bottom:12px;">
+        <div>
+          <label style="font-size:0.78rem;font-weight:600;">Pages to Print (e.g. all, 1-3, odd, even, first:2)</label>
+          <input type="text" id="inpOvPageRange" value="all" style="width:100%;" />
+        </div>
+        <div>
+          <label style="font-size:0.78rem;font-weight:600;">Number of Copies</label>
+          <input type="number" id="inpOvCopies" min="1" max="50" value="1" style="width:100%;" />
+        </div>
+        <div>
+          <label style="font-size:0.78rem;font-weight:600;">Color Mode</label>
+          <select id="inpOvColorMode" style="width:100%;">
+            <option value="bw">⚫ Black &amp; White (Monochrome)</option>
+            <option value="color">🎨 Full Colour</option>
+          </select>
+        </div>
+        <div>
+          <label style="font-size:0.78rem;font-weight:600;">Duplex / Sides</label>
+          <select id="inpOvDuplexMode" style="width:100%;">
+            <option value="OneSided">Single-Sided (Simplex)</option>
+            <option value="TwoSidedLongEdge">Double-Sided — Long Edge</option>
+            <option value="TwoSidedShortEdge">Double-Sided — Short Edge</option>
+          </select>
+        </div>
+        <div>
+          <label style="font-size:0.78rem;font-weight:600;">Paper Size</label>
+          <select id="inpOvPaperSize" style="width:100%;">
+            <option value="A4">A4 (210 × 297 mm)</option>
+            <option value="Legal">Legal</option>
+            <option value="Letter">US Letter</option>
+          </select>
+        </div>
+        <div>
+          <label style="font-size:0.78rem;font-weight:600;">Layout (N-Up)</label>
+          <select id="inpOvPagesPerSheet" style="width:100%;">
+            <option value="1">1 Page per Side</option>
+            <option value="2">2 Pages per Side (2-in-1)</option>
+            <option value="4">4 Pages per Side (4-in-1)</option>
+          </select>
+        </div>
+        <div style="grid-column:1 / -1;">
+          <label style="font-size:0.78rem;font-weight:600;">🖨️ Target Printer Queue for This Order</label>
+          <select id="inpOvTargetQueue" style="width:100%;">
+            <option value="">(Auto-Route by B&amp;W / Color Fleet Setting)</option>
+          </select>
+        </div>
+      </div>
+      <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:14px;">
+        <button class="btn btn-secondary" onclick="closeOverrideModal()">Cancel</button>
+        <button class="btn btn-success" onclick="submitOverrideSettings()">Apply Changes &amp; Recalculate</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Pro Upgrade Modal -->
+  <div id="modalProUpgrade" style="display:none;position:fixed;top:0;left:0;right:0;bottom:0;background:rgba(0,0,0,0.65);z-index:9999;align-items:center;justify-content:center;padding:16px;">
+    <div style="background:#fff;border-radius:14px;max-width:480px;width:100%;padding:24px;box-shadow:0 20px 25px -5px rgba(0,0,0,0.3);position:relative;">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:14px;">
+        <h3 style="margin:0;font-size:1.15rem;display:flex;align-items:center;gap:8px;">
+          <span>⚡ Upgrade to PrintAway Pro</span>
+        </h3>
+        <button onclick="closeProUpgradeModal()" style="background:none;border:none;font-size:1.3rem;cursor:pointer;color:#64748b;">&times;</button>
+      </div>
+
+      <p style="font-size:0.85rem;color:#475569;margin-bottom:16px;line-height:1.4;">
+        Unlock unlimited daily printing, automated Smart Color Routing, and multi-printer queue balancing.
+      </p>
+
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-bottom:18px;">
+        <label style="border:2px solid #4f46e5;border-radius:10px;padding:12px;cursor:pointer;background:#eef2ff;display:block;">
+          <input type="radio" name="proPlan" value="annual" checked style="margin-right:6px;" />
+          <strong style="font-size:0.9rem;color:#1e1b4b;">Annual Plan</strong>
+          <div style="font-size:1.15rem;font-weight:800;color:#4338ca;margin-top:4px;">₹149 <span style="font-size:0.75rem;font-weight:600;">/ mo</span></div>
+          <div style="font-size:0.72rem;color:#6366f1;font-weight:700;margin-top:2px;">Billed as ₹1,788/yr (Save 40%)</div>
+        </label>
+
+        <label style="border:1px solid #cbd5e1;border-radius:10px;padding:12px;cursor:pointer;display:block;">
+          <input type="radio" name="proPlan" value="monthly" style="margin-right:6px;" />
+          <strong style="font-size:0.9rem;color:#1e293b;">Monthly Plan</strong>
+          <div style="font-size:1.15rem;font-weight:800;color:#0f172a;margin-top:4px;">₹249 <span style="font-size:0.75rem;font-weight:600;">/ mo</span></div>
+          <div style="font-size:0.72rem;color:#64748b;margin-top:2px;">Billed monthly</div>
+        </label>
+      </div>
+
+      <div style="margin-bottom:16px;">
+        <button id="btnPayProRzp" class="btn" style="width:100%;background:linear-gradient(135deg, #4f46e5 0%, #7c3aed 100%);color:#fff;border:none;padding:12px 18px;border-radius:10px;font-weight:800;font-size:0.95rem;display:flex;align-items:center;justify-content:center;gap:8px;box-shadow:0 4px 15px rgba(79, 70, 229, 0.35);cursor:pointer;" onclick="payProWithRazorpay()">
+          <span>⚡ Pay via Razorpay &amp; Upgrade Instantly</span>
+        </button>
+        <p style="font-size:0.75rem;color:#64748b;text-align:center;margin-top:6px;">
+          ✓ Instant automated activation via UPI (GPay, PhonePe, Paytm, QR), Cards &amp; NetBanking.
+        </p>
+      </div>
+
+      <div style="text-align:center;margin:12px 0 10px;font-size:0.72rem;font-weight:700;color:#94a3b8;letter-spacing:0.05em;">
+        — OR PAY DIRECTLY VIA UPI VPA —
+      </div>
+
+      <div style="background:#f1f5f9;border-radius:10px;padding:10px 12px;font-size:0.8rem;color:#334155;margin-bottom:12px;">
+        <div>Pay via any UPI app (GPay / PhonePe / Paytm / BHIM) to:</div>
+        <div style="font-family:monospace;font-weight:bold;color:#4338ca;margin-top:2px;font-size:0.92rem;">shivam@upi</div>
+      </div>
+
+      <div style="margin-bottom:14px;">
+        <label style="display:block;font-size:0.78rem;font-weight:600;margin-bottom:4px;color:#1e293b;">UPI Transaction Reference (UTR / Txn ID)</label>
+        <div style="display:flex;gap:8px;">
+          <input type="text" id="inpProUtr" placeholder="e.g. 334156789012" style="flex:1;padding:8px 10px;border:1px solid #cbd5e1;border-radius:8px;font-size:0.82rem;" />
+          <button class="btn btn-secondary" style="font-size:0.8rem;padding:6px 12px;" onclick="submitProRequest()">Submit UTR</button>
+        </div>
+      </div>
+
+      <div style="display:flex;justify-content:flex-end;">
+        <button class="btn btn-secondary" style="font-size:0.8rem;" onclick="closeProUpgradeModal()">Close</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: Document / Order File Preview -->
+  <div id="modalFilePreview" class="modal-backdrop hidden">
+    <div class="modal-card" style="max-width:920px;width:95vw;max-height:92vh;display:flex;flex-direction:column;padding:18px;">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;margin-bottom:10px;flex-wrap:wrap;">
+        <div>
+          <h3 style="font-size:1.05rem;margin:0;">👁️ Document Preview: <span id="lblPreviewTitle">document.pdf</span></h3>
+          <div id="lblPreviewMeta" style="font-size:0.76rem;color:var(--muted);margin-top:2px;">Loading PDF from station vault...</div>
+        </div>
+        <div style="display:flex;gap:8px;align-items:center;">
+          <a id="lnkPreviewDownload" href="#" download="document.pdf" class="btn btn-secondary hidden" style="font-size:0.8rem;text-decoration:none;">⬇️ Download</a>
+          <button type="button" class="btn btn-secondary" onclick="closeFilePreviewModal()" style="font-size:0.85rem;">✕ Close</button>
+        </div>
+      </div>
+      <div id="previewStatusBox" style="padding:18px;text-align:center;color:var(--muted);font-size:0.9rem;">
+        ⏳ Loading PDF preview from local PrintAway station...
+      </div>
+      <iframe id="previewPdfFrame" class="hidden" style="width:100%;height:72vh;border:1px solid #cbd5e1;border-radius:8px;background:#f8fafc;"></iframe>
+    </div>
+  </div>
+
+  <script>
+    // Tab switching support
+    let currentAdminTab = localStorage.getItem('printaway_admin_tab') || 'orders';
+    function switchAdminTab(tabName) {
+      currentAdminTab = tabName;
+      localStorage.setItem('printaway_admin_tab', tabName);
+
+      const tabs = ['orders', 'ledger', 'hardware', 'settings'];
+      tabs.forEach(t => {
+        const btn = document.getElementById('tabBtn' + t.charAt(0).toUpperCase() + t.slice(1));
+        const sec = document.getElementById('tabSection' + t.charAt(0).toUpperCase() + t.slice(1));
+        if (btn) btn.classList.toggle('active', t === tabName);
+        if (sec) sec.classList.toggle('hidden', t !== tabName);
+      });
+    }
+
+    // Auto-detect ?station=https://... query parameter for seamless Netlify integration
+    const adminStationParam = new URLSearchParams(window.location.search).get('station');
+    if (adminStationParam) {
+      localStorage.setItem('printaway_api_base', adminStationParam.trim().replace(/\/+$/, ''));
+    }
+
+    const DEFAULT_STATION_URL = '';
+    function getActiveShopId() {
+      const spShop = new URLSearchParams(window.location.search).get('shop');
+      if (spShop && spShop.trim()) {
+        const clean = spShop.trim().toLowerCase().replace(/[^a-z0-9_-]/g, '');
+        localStorage.setItem('printaway_shop_id', clean);
+        return clean;
+      }
+      return localStorage.getItem('printaway_shop_id') || '';
+    }
+
+    function getRegistryTopicForShop(shopId) {
+      const sid = (shopId || '').trim().toLowerCase();
+      if (!sid || sid === 'pilot' || sid === 'printaway-pilot') {
+        return 'printaway_station_registry_pilot_9f8a7b6c5d4e';
+      }
+      return 'printaway_station_registry_' + sid + '_9f8a7b';
+    }
+
+    function switchShopPrompt() {
+      const cur = getActiveShopId();
+      const entered = prompt("Enter the Shop ID to manage (as shown in the station window):", cur);
+      if (entered !== null && entered.trim()) {
+        const clean = entered.trim().toLowerCase().replace(/[^a-z0-9_-]/g, '');
+        localStorage.setItem('printaway_shop_id', clean);
+        localStorage.removeItem('printaway_api_base');
+        const url = new URL(window.location.href);
+        url.searchParams.set('shop', clean);
+        window.location.href = url.toString();
+      }
+    }
+
+    async function autoDiscoverLiveStation(force = false) {
+      if (window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1') {
+        return '';
+      }
+      const cached = localStorage.getItem('printaway_api_base');
+      if (cached && (cached.includes('api.trycloudflare.com') || cached.includes('pkg.trycloudflare.com'))) {
+        localStorage.removeItem('printaway_api_base');
+      }
+      if (force) {
+        localStorage.removeItem('printaway_api_base');
+      }
+      const sp = new URLSearchParams(window.location.search).get('station');
+      if (sp) {
+        const cleanSp = sp.trim().replace(/\/+$/, '');
+        if (!cleanSp.includes('api.trycloudflare.com') && !cleanSp.includes('pkg.trycloudflare.com')) {
+          localStorage.setItem('printaway_api_base', cleanSp);
+          return cleanSp;
+        }
+      }
+
+      const shopId = getActiveShopId();
+      const badgeEl = document.getElementById('lblAdminShopBadge');
+      if (badgeEl) badgeEl.textContent = shopId;
+
+      // Helper to ping candidate tunnel before trusting it (verifies JSON response, bypasses Pinggy splash only on Pinggy hosts)
+      async function isTunnelAlive(candidateUrl) {
+        if (!candidateUrl || !candidateUrl.startsWith('https://')) return false;
+        if (candidateUrl.includes('api.trycloudflare.com') || candidateUrl.includes('pkg.trycloudflare.com') ||
+            candidateUrl.includes('update.trycloudflare.com') || candidateUrl.includes('staging.trycloudflare.com')) return false;
+        const isPinggy = candidateUrl.toLowerCase().includes('pinggy');
+        const opts = (sig) => isPinggy ? { signal: sig, headers: { 'X-Pinggy-No-Screen': '1' } } : { signal: sig };
+        try {
+          const ctrl = new AbortController();
+          const tid = setTimeout(() => ctrl.abort(), 3000);
+          const res = await fetch(candidateUrl + '/api/health', opts(ctrl.signal));
+          clearTimeout(tid);
+          if (res.ok) {
+            const txt = await res.text();
+            if (txt && txt.trimStart().startsWith('{')) return true;
+          }
+        } catch { }
+        try {
+          const ctrl2 = new AbortController();
+          const tid2 = setTimeout(() => ctrl2.abort(), 2500);
+          const res2 = await fetch(candidateUrl + '/api/shop/status', opts(ctrl2.signal));
+          clearTimeout(tid2);
+          if (res2.ok) {
+            const txt2 = await res2.text();
+            if (txt2 && txt2.trimStart().startsWith('{')) return true;
+          }
+        } catch { }
+        return false;
+      }
+
+      if (!force && cached && cached.startsWith('https://') && (await isTunnelAlive(cached))) {
+        return cached;
+      }
+      localStorage.removeItem('printaway_api_base');
+
+      // Priority 1: Supabase lookup for live tunnel URL
+      try {
+        const sbRes = await fetch(`https://zduoifzakiojfqbtxqqm.supabase.co/rest/v1/shops?shop_id=eq.${encodeURIComponent(shopId)}&select=live_tunnel_url`, {
+          headers: {
+            'apikey': 'sb_publishable_rhmUZZbKhXiJxrChcPTbsg_gFIH9FdO',
+            'Accept': 'application/json'
+          },
+          cache: 'no-store'
+        });
+        if (sbRes.ok) {
+          const list = await sbRes.json();
+          if (list && list.length > 0 && list[0].live_tunnel_url && list[0].live_tunnel_url.startsWith('https://')) {
+            const cleanUrl = list[0].live_tunnel_url.trim().replace(/\/+$/, '');
+            if (!cleanUrl.includes('api.trycloudflare.com') && !cleanUrl.includes('pkg.trycloudflare.com')) {
+              if (await isTunnelAlive(cleanUrl)) {
+                localStorage.setItem('printaway_api_base', cleanUrl);
+                return cleanUrl;
+              }
+            }
+          }
+        }
+      } catch (err) { }
+
+      // Priority 2: ntfy registry lookup (newest entries first)
+      try {
+        const topic = getRegistryTopicForShop(shopId);
+        const res = await fetch('https://ntfy.sh/' + topic + '/raw?poll=1&since=12h', { cache: 'no-store' });
+        if (res.ok) {
+          const text = await res.text();
+          const lines = text.split(/\r?\n/)
+            .map(l => l.trim())
+            .filter(l => l.startsWith('https://') && !l.includes('api.trycloudflare.com') && !l.includes('pkg.trycloudflare.com'));
+          for (let i = lines.length - 1; i >= Math.max(0, lines.length - 4); i--) {
+            const candidate = lines[i].replace(/\/+$/, '');
+            if (await isTunnelAlive(candidate)) {
+              localStorage.setItem('printaway_api_base', candidate);
+              return candidate;
+            }
+          }
+        }
+      } catch (e) { }
+
+      return DEFAULT_STATION_URL;
+    }
+
+    autoDiscoverLiveStation();
+
+    function apiUrl(path) {
+      let base = (localStorage.getItem('printaway_api_base') || '').trim();
+      if (!base && (window.location.hostname !== 'localhost' && window.location.hostname !== '127.0.0.1')) {
+        base = DEFAULT_STATION_URL;
+      }
+      if (!base) return path;
+      return base.replace(/\/+$/, '') + path;
+    }
+
+    async function isAdminHtmlResponse(res, urlStr) {
+      if (!res) return false;
+      if (urlStr && (urlStr.includes('/file') || urlStr.includes('/api/admin/files/'))) return false;
+      const ctype = (res.headers && res.headers.get('content-type') ? res.headers.get('content-type') : '').toLowerCase();
+      if (ctype.includes('text/html') || ctype.includes('application/xhtml')) return true;
+      try {
+        const txt = await res.clone().text();
+        const t = (txt || '').trimStart();
+        if (t.startsWith('<!DOCTYPE') || t.startsWith('<!doctype') || t.startsWith('<html')) return true;
+      } catch { }
+      return false;
+    }
+
+    // Transparent auto-healing fetch wrapper for station API calls over dynamic tunnels
+    (function installStationFetchAutoHeal() {
+      const nativeFetch = window.fetch.bind(window);
+      window.fetch = async function(input, init) {
+        let urlStr = typeof input === 'string' ? input : (input && input.url ? input.url : '');
+        const isStationApiCall = typeof input === 'string' &&
+          urlStr.includes('/api/') &&
+          !urlStr.endsWith('/api/health') &&
+          !urlStr.endsWith('/api/shop/status') &&
+          !urlStr.includes('supabase.co') &&
+          !urlStr.includes('ntfy.sh');
+
+        if (!isStationApiCall) {
+          return nativeFetch(input, init);
+        }
+
+        const isCloudHosted = window.location.hostname !== 'localhost' && window.location.hostname !== '127.0.0.1';
+        if (isCloudHosted && urlStr.startsWith('/api/')) {
+          const freshBase = await autoDiscoverLiveStation(true);
+          if (freshBase && freshBase.startsWith('https://')) {
+            urlStr = freshBase.replace(/\/+$/, '') + urlStr;
+          } else {
+            throw new Error('Shop station tunnel is offline or still connecting. Verify PrintAway.exe is running on the shop PC.');
+          }
+        }
+
+        let res = null;
+        let firstErr = null;
+        try {
+          res = await nativeFetch(urlStr, init);
+          const htmlFallback = await isAdminHtmlResponse(res, urlStr);
+          if (![502, 503, 504, 530].includes(res.status) && !htmlFallback) {
+            return res;
+          }
+          if (htmlFallback) {
+            firstErr = new Error('Station tunnel returned HTML page instead of JSON API');
+          }
+        } catch (err) {
+          firstErr = err;
+        }
+
+        try {
+          const fresh = await autoDiscoverLiveStation(true);
+          if (fresh && fresh.startsWith('https://')) {
+            const pathOnly = urlStr.replace(/^https?:\/\/[^/]+/, '');
+            const retryUrl = fresh.replace(/\/+$/, '') + pathOnly;
+            return await nativeFetch(retryUrl, init);
+          }
+        } catch { }
+
+        if (res && !(await isAdminHtmlResponse(res, urlStr))) return res;
+        throw firstErr || new Error('Station tunnel unreachable. Check that PrintAway.exe is running and Online.');
+      };
+    })();
+
+    function configureStationUrl() {
+      const cur = localStorage.getItem('printaway_api_base') || '';
+      const entered = prompt(
+        "Enter your PrintAway Station Backend URL (e.g. https://your-tunnel.trycloudflare.com or leave empty to auto-discover):\n\nNote: Browsers block http://127.0.0.1 on HTTPS pages. To use local station directly, open http://127.0.0.1:8080/admin in a new tab.",
+        cur
+      );
+      if (entered !== null) {
+        const val = entered.trim();
+        if (val.startsWith('http://localhost') || val.startsWith('http://127.0.0.1')) {
+          alert("Web browsers block 'http://' localhost requests from secure 'https://' websites (Mixed Content Security Policy).\n\nTo manage the counter locally without a tunnel, open http://127.0.0.1:8080/admin directly in a new browser tab!\n\nOr enter your secure HTTPS tunnel URL here.");
+        }
+        if (val) {
+          localStorage.setItem('printaway_api_base', val);
+        } else {
+          localStorage.removeItem('printaway_api_base');
+        }
+        location.reload();
+      }
+    }
+
+    let adminSessionToken = localStorage.getItem('printaway_admin_session') || null;
+    let adminCsrfToken = localStorage.getItem('printaway_admin_csrf') || null;
+    let dashTimer = null;
+    let cachedOrders = [];
+
+    function showNotice(msg, isError) {
+      const el = document.getElementById('adminMsg');
+      if (!msg) { el.classList.add('hidden'); return; }
+      el.textContent = msg;
+      el.className = 'alert ' + (isError ? 'alert-error' : 'alert-ok');
+      el.classList.remove('hidden');
+    }
+
+    // Shop selector on Login card
+    function onLoginShopSelected() {
+      const sel = document.getElementById('loginShopSelect');
+      const val = sel.value;
+      const wrapCustom = document.getElementById('wrapCustomShopId');
+      const inpUser = document.getElementById('loginUser');
+
+      if (val === '__custom__') {
+        wrapCustom.classList.remove('hidden');
+        inpUser.value = document.getElementById('loginCustomShopId').value.trim();
+      } else {
+        wrapCustom.classList.add('hidden');
+        inpUser.value = val;
+        localStorage.setItem('printaway_shop_id', val);
+        const badgeEl = document.getElementById('lblAdminShopBadge');
+        if (badgeEl) badgeEl.textContent = val;
+      }
+    }
+
+    function onCustomShopInput(val) {
+      const clean = (val || '').trim().toLowerCase().replace(/[^a-z0-9_-]/g, '');
+      document.getElementById('loginUser').value = clean;
+      if (clean) {
+        localStorage.setItem('printaway_shop_id', clean);
+      }
+    }
+
+    async function loadShopListForLogin() {
+      const sel = document.getElementById('loginShopSelect');
+      if (!sel) return;
+      const curShop = getActiveShopId();
+
+      try {
+        const res = await fetch('https://zduoifzakiojfqbtxqqm.supabase.co/rest/v1/shops?select=*', {
+          headers: {
+            'apikey': 'sb_publishable_rhmUZZbKhXiJxrChcPTbsg_gFIH9FdO',
+            'Accept': 'application/json'
+          }
+        });
+        if (res.ok) {
+          const shops = await res.json();
+          if (shops && shops.length > 0) {
+            let html = '';
+            let matched = false;
+            shops.forEach(s => {
+              const isSel = (s.shop_id === curShop);
+              if (isSel) matched = true;
+              const sid = String(s.shop_id || '').toLowerCase().replace(/[^a-z0-9_-]/g, '');
+              if (!sid) return;
+              const sname = String(s.shop_name || sid).replace(/[&<>"']/g, ch => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]));
+              html += `<option value="${sid}" ${isSel ? 'selected' : ''}>${sname} (${sid})</option>`;
+            });
+            html += `<option value="__custom__" ${matched ? '' : 'selected'}>✏️ Enter your Shop ID...</option>`;
+            sel.innerHTML = html;
+            document.getElementById('wrapCustomShopId').classList.toggle('hidden', matched);
+            if (!matched && curShop) {
+              sel.value = '__custom__';
+              document.getElementById('wrapCustomShopId').classList.remove('hidden');
+              document.getElementById('loginCustomShopId').value = curShop;
+            }
+          }
+        }
+      } catch (e) { }
+
+      // Update initial username field
+      if (sel.value && sel.value !== '__custom__') {
+        document.getElementById('loginUser').value = sel.value;
+      } else {
+        document.getElementById('loginUser').value = curShop || '';
+        if (curShop) document.getElementById('loginCustomShopId').value = curShop;
+      }
+    }
+
+    async function doAdminLogin() {
+      showNotice(null);
+      const selShop = document.getElementById('loginShopSelect').value;
+      const shopId = selShop === '__custom__'
+        ? (document.getElementById('loginCustomShopId').value.trim() || getActiveShopId())
+        : selShop;
+      const username = document.getElementById('loginUser').value.trim();
+      const password = document.getElementById('loginPass').value;
+      const btn = document.getElementById('btnAdminSignIn');
+
+      if (!shopId) {
+        showNotice('Please enter your Shop ID.', true);
+        return;
+      }
+      if (!username || !password) {
+        showNotice('Please enter your username and password.', true);
+        return;
+      }
+
+      if (btn) {
+        btn.disabled = true;
+        btn.innerHTML = 'Signing in...';
+      }
+
+      try {
+        localStorage.setItem('printaway_shop_id', shopId);
+        const liveBase = await autoDiscoverLiveStation(true);
+        if (window.location.hostname !== 'localhost' && window.location.hostname !== '127.0.0.1' && !liveBase) {
+          showNotice(`Station "${shopId}" appears offline or tunnel is reconnecting. Ensure PrintAway.exe is running on the counter PC.`, true);
+          return;
+        }
+        const res = await fetch(apiUrl('/api/admin/login'), {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ username, password, shopId })
+        });
+        const data = await res.json();
+        if (!res.ok || data.error) {
+          showNotice(data.message || 'Login failed', true);
+          return;
+        }
+
+        adminSessionToken = data.sessionToken;
+        adminCsrfToken = data.csrfToken;
+        localStorage.setItem('printaway_admin_session', adminSessionToken);
+        localStorage.setItem('printaway_admin_csrf', adminCsrfToken);
+        localStorage.setItem('printaway_shop_id', shopId);
+
+        document.getElementById('loginCard').classList.add('hidden');
+        document.getElementById('dashboardContent').classList.remove('hidden');
+        document.getElementById('btnRefreshTop').classList.remove('hidden');
+        document.getElementById('btnLogoutTop').classList.remove('hidden');
+
+        switchAdminTab(currentAdminTab);
+        await loadLiveWindowsQueues();
+        await loadDashboard();
+        if (dashTimer) clearInterval(dashTimer);
+        dashTimer = setInterval(loadDashboard, 3000);
+      } catch (e) {
+        showNotice('Login error: ' + e.message, true);
+      } finally {
+        if (btn) {
+          btn.disabled = false;
+          btn.innerHTML = 'Sign In to Admin Dashboard &rarr;';
+        }
+      }
+    }
+
+    function doAdminLogout() {
+      localStorage.removeItem('printaway_admin_session');
+      localStorage.removeItem('printaway_admin_csrf');
+      adminSessionToken = null;
+      adminCsrfToken = null;
+      document.getElementById('dashboardContent').classList.add('hidden');
+      document.getElementById('loginCard').classList.remove('hidden');
+      document.getElementById('btnRefreshTop').classList.add('hidden');
+      document.getElementById('btnLogoutTop').classList.add('hidden');
+      if (dashTimer) clearInterval(dashTimer);
+    }
+
+    function adminHeaders() {
+      return {
+        'Content-Type': 'application/json',
+        'X-Admin-Session': adminSessionToken || '',
+        'X-CSRF-Token': adminCsrfToken || ''
+      };
+    }
+
+    let knownPaidApprovalIds = null;
+    function playApprovalChime() {
+      try {
+        const AudioCtx = window.AudioContext || window.webkitAudioContext;
+        if (!AudioCtx) return;
+        const ctx = new AudioCtx();
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.connect(gain);
+        gain.connect(ctx.destination);
+        osc.type = 'sine';
+        osc.frequency.setValueAtTime(587.33, ctx.currentTime);
+        osc.frequency.setValueAtTime(880, ctx.currentTime + 0.15);
+        gain.gain.setValueAtTime(0.25, ctx.currentTime);
+        gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.6);
+        osc.start();
+        osc.stop(ctx.currentTime + 0.6);
+      } catch (e) { }
+    }
+
+    let currentPeriodFilter = 'today';
+
+    function setPeriodFilter(period) {
+      currentPeriodFilter = period;
+      const inp = document.getElementById('inpSpecificDate');
+      if (inp) inp.value = '';
+      updatePeriodButtons();
+      loadDashboard();
+    }
+
+    function setCustomDateFilter(dt) {
+      if (!dt) return;
+      currentPeriodFilter = dt;
+      updatePeriodButtons();
+      loadDashboard();
+    }
+
+    function inspectDateOrders(dt) {
+      currentPeriodFilter = dt;
+      const inp = document.getElementById('inpSpecificDate');
+      if (inp) inp.value = dt;
+      updatePeriodButtons();
+      loadDashboard();
+      switchAdminTab('orders');
+    }
+
+    function updatePeriodButtons() {
+      const btns = {
+        'today': document.getElementById('btnPeriodToday'),
+        'yesterday': document.getElementById('btnPeriodYesterday'),
+        'last7days': document.getElementById('btnPeriod7Days'),
+        'all': document.getElementById('btnPeriodAll')
+      };
+      for (const k in btns) {
+        if (btns[k]) {
+          btns[k].className = (currentPeriodFilter === k) ? 'btn btn-primary' : 'btn btn-secondary';
+        }
+      }
+      const lbl = document.getElementById('lblPeriodScopeBadge');
+      if (lbl) {
+        if (currentPeriodFilter === 'today') lbl.textContent = 'Viewing: Today (IST)';
+        else if (currentPeriodFilter === 'yesterday') lbl.textContent = 'Viewing: Yesterday (IST)';
+        else if (currentPeriodFilter === 'last7days') lbl.textContent = 'Viewing: Last 7 Days (IST)';
+        else if (currentPeriodFilter === 'all') lbl.textContent = 'Viewing: All Time';
+        else lbl.textContent = 'Viewing: ' + currentPeriodFilter;
+      }
+    }
+
+    function renderDailyBreakdownTable(list) {
+      const tbody = document.getElementById('dailyBreakdownBody');
+      if (!tbody) return;
+      if (!list || !list.length) {
+        tbody.innerHTML = '<tr><td colspan="8" style="text-align:center;color:var(--muted);padding:14px;">No prints recorded yet for this station.</td></tr>';
+        return;
+      }
+      tbody.innerHTML = list.map(item => {
+        const isCurrent = (currentPeriodFilter === item.date || (currentPeriodFilter === 'today' && item.isToday));
+        const rowBg = isCurrent ? 'background:#f0fdf4;' : '';
+        const todayTag = item.isToday ? '<span class="badge badge-ready" style="font-size:0.65rem;margin-left:4px;">TODAY</span>' : '';
+
+        return `<tr style="${rowBg}">
+          <td><strong>${item.date}</strong>${todayTag}</td>
+          <td><strong>${item.totalOrders}</strong> orders</td>
+          <td>
+            <span style="color:#15803d;font-weight:700;">${item.completedOrders} done</span> / 
+            <span style="color:#b45309;font-weight:700;">${item.pendingApproval} pending</span>
+          </td>
+          <td><span class="badge badge-bw">${item.bwSides || 0} sides</span></td>
+          <td><span class="badge badge-color">${item.colorSides || 0} sides</span></td>
+          <td><strong>${item.printedSides} sides</strong> / ${item.physicalSheets} sheets</td>
+          <td><strong style="color:var(--primary);font-size:0.88rem;">₹${Number(item.revenueInr).toFixed(2)}</strong></td>
+          <td style="text-align:right;">
+            <button class="btn btn-secondary" onclick="inspectDateOrders('${item.date}')" style="font-size:0.72rem;padding:3px 8px;">
+              🔍 View Day
+            </button>
+          </td>
+        </tr>`;
+      }).join('');
+    }
+
+    async function loadDashboard() {
+      if (!adminSessionToken) return;
+      const st = document.getElementById('filterState') ? document.getElementById('filterState').value : 'all';
+      const q = document.getElementById('searchBox') ? document.getElementById('searchBox').value : '';
+      const activeShop = getActiveShopId();
+      try {
+        const queryUrl = apiUrl('/api/admin/dashboard?state=' + encodeURIComponent(st) + 
+          '&q=' + encodeURIComponent(q) + 
+          '&date=' + encodeURIComponent(currentPeriodFilter) + 
+          '&shop=' + encodeURIComponent(activeShop));
+        const res = await fetch(queryUrl, {
+          headers: adminHeaders()
+        });
+        const data = await res.json();
+        if (!res.ok || data.error) {
+          if (res.status === 401) {
+            doAdminLogout();
+          }
+          return;
+        }
+
+        const m = data.metrics;
+        document.getElementById('kpiApproval').textContent = m.paidAwaitingApproval;
+        document.getElementById('kpiActiveQueue').textContent = m.activePrintQueue;
+        document.getElementById('kpiReady').textContent = m.readyForPickup;
+        document.getElementById('kpiCollected').textContent = m.collectedOrders;
+        document.getElementById('kpiRevenue').textContent = Number(m.verifiedRevenueInr).toFixed(2);
+        document.getElementById('kpiSides').textContent = m.totalPrintedSides;
+        document.getElementById('kpiSheets').textContent = m.totalPhysicalSheets;
+
+        if (document.getElementById('lblActiveShopSlug')) {
+          document.getElementById('lblActiveShopSlug').textContent = activeShop;
+        }
+
+        renderDailyBreakdownTable(data.dailyBreakdown || []);
+
+        const shop = data.shopStatus;
+        document.getElementById('lblStationStatus').textContent = shop.statusReason;
+        document.getElementById('lblFreeDisk').textContent = m.freeDiskMb;
+        document.getElementById('lblActiveQueueTop').textContent = shop.activeQueueName || 'Xerox B1025 Multifunction Printer';
+        if (document.getElementById('inpShopId')) document.getElementById('inpShopId').value = shop.shopId || activeShop;
+        if (document.getElementById('inpShopName')) document.getElementById('inpShopName').value = shop.shopName || '';
+        if (document.getElementById('lblAdminShopBadge')) document.getElementById('lblAdminShopBadge').textContent = (shop.shopId || activeShop);
+        const portalBase = (window.location.hostname !== 'localhost' && window.location.hostname !== '127.0.0.1') ? window.location.origin : 'https://printitaway.vercel.app';
+        if (document.getElementById('lblShopQrUrl')) document.getElementById('lblShopQrUrl').textContent = `${portalBase}/?shop=${shop.shopId || activeShop}`;
+        if (document.getElementById('selBwQueueSwitch') && shop.bwQueueName !== undefined) document.getElementById('selBwQueueSwitch').value = shop.bwQueueName || '';
+        if (document.getElementById('selColorQueueSwitch') && shop.colorQueueName !== undefined) document.getElementById('selColorQueueSwitch').value = shop.colorQueueName || '';
+        if (document.getElementById('selLiveBwQueue') && shop.bwQueueName !== undefined) document.getElementById('selLiveBwQueue').value = shop.bwQueueName || '';
+        if (document.getElementById('selLiveColorQueue') && shop.colorQueueName !== undefined) document.getElementById('selLiveColorQueue').value = shop.colorQueueName || '';
+
+        // Fetch SaaS Daily Quota telemetry
+        try {
+          let currentTier = 'free';
+          let pagesToday = 0;
+          let remainingPages = 10;
+          let isHardBlocked = false;
+          let isQuotaExceeded = false;
+
+          // Check station API
+          try {
+            const qRes = await fetch(apiUrl('/api/saas/quota?shop=' + encodeURIComponent(activeShop) + '&refresh=1'));
+            if (qRes.ok) {
+              const q = await qRes.json();
+              if (q.tier) currentTier = q.tier;
+              if (q.pagesPrintedToday !== undefined) pagesToday = q.pagesPrintedToday;
+              if (q.remainingPagesToday !== undefined) remainingPages = q.remainingPagesToday;
+              isHardBlocked = !!q.isHardBlocked;
+              isQuotaExceeded = !!q.isQuotaExceeded;
+            }
+          } catch (err) { }
+
+          // Directly verify with Supabase Cloud Control Plane (instant reflection of Super-Admin tier changes)
+          try {
+            const sbRes = await fetch(`https://zduoifzakiojfqbtxqqm.supabase.co/rest/v1/shops?shop_id=eq.${encodeURIComponent(activeShop)}&select=subscription_tier,daily_page_quota`, {
+              headers: {
+                'apikey': 'sb_publishable_rhmUZZbKhXiJxrChcPTbsg_gFIH9FdO',
+                'Accept': 'application/json'
+              }
+            });
+            if (sbRes.ok) {
+              const sbList = await sbRes.json();
+              if (sbList && sbList.length > 0 && sbList[0].subscription_tier) {
+                currentTier = sbList[0].subscription_tier;
+              }
+            }
+          } catch (err) { }
+
+          const isPro = currentTier && currentTier.startsWith('pro');
+          const btnUpgrade = document.getElementById('btnUpgradeProTop');
+          if (isPro) {
+            document.getElementById('saasPlanTitle').textContent = `PrintAway Pro Active (${currentTier === 'pro_annual' ? '₹149/mo Annual' : '₹249/mo Monthly'})`;
+            document.getElementById('saasTierBadge').textContent = 'PRO UNLIMITED';
+            document.getElementById('saasTierBadge').style.background = '#dcfce7';
+            document.getElementById('saasTierBadge').style.color = '#15803d';
+            document.getElementById('saasQuotaSub').textContent = 'Unlimited daily printing, Smart Color Routing & multi-printer balancing active.';
+            if (btnUpgrade) {
+              btnUpgrade.textContent = '✨ Pro Active';
+              btnUpgrade.style.background = '#15803d';
+              btnUpgrade.disabled = true;
+            }
+          } else {
+            document.getElementById('saasPlanTitle').textContent = `Daily Printing Quota: ${pagesToday} / 10 Pages (Free Tier)`;
+            document.getElementById('saasTierBadge').textContent = 'FREE';
+            document.getElementById('saasTierBadge').style.background = '#e0e7ff';
+            document.getElementById('saasTierBadge').style.color = '#4338ca';
+            if (btnUpgrade) {
+              btnUpgrade.textContent = '⚡ Upgrade to Pro (₹149/mo)';
+              btnUpgrade.style.background = 'linear-gradient(135deg,#4f46e5,#7c3aed)';
+              btnUpgrade.disabled = false;
+            }
+            if (isHardBlocked) {
+              document.getElementById('saasQuotaSub').innerHTML = '<span style="color:#dc2626;font-weight:bold;">🚫 Limit reached (10/10). Order creation blocked until tomorrow or upgrade to Pro.</span>';
+            } else if (isQuotaExceeded) {
+              document.getElementById('saasQuotaSub').innerHTML = '<span style="color:#d97706;font-weight:bold;">⚠️ Daily limit (10/10) reached. Grace buffer active. Upgrade to Pro for unlimited printing.</span>';
+            } else {
+              document.getElementById('saasQuotaSub').textContent = `Remaining today: ${remainingPages} pages. Resets at midnight IST.`;
+            }
+          }
+        } catch (e) { }
+
+        if (shop.pricing) {
+          document.getElementById('lblPriceVer').textContent = 'v' + shop.pricing.version;
+          document.getElementById('inpSimplexRate').value = Number(shop.pricing.simplexPerSideInr).toFixed(2);
+          document.getElementById('inpDuplexRate').value = Number(shop.pricing.duplexPerSideInr).toFixed(2);
+          document.getElementById('inpColorSimplexRate').value = Number(shop.pricing.colorSimplexPerSideInr || 10).toFixed(2);
+          document.getElementById('inpColorDuplexRate').value = Number(shop.pricing.colorDuplexPerSideInr || 8).toFixed(2);
+          document.getElementById('inpMinOrder').value = Number(shop.pricing.minOrderChargeInr).toFixed(2);
+          document.getElementById('inpTax').value = Number(shop.pricing.taxPercent).toFixed(2);
+        }
+
+        document.getElementById('chkSupportsColor').checked = !!shop.supportsColor;
+        document.getElementById('chkSupportsDuplex').checked = !!shop.supportsDuplex;
+        document.getElementById('chkSupportsPageRange').checked = !!shop.supportsPageRange;
+        if (shop.allowedPaperSizes) document.getElementById('inpAllowedPapers').value = shop.allowedPaperSizes;
+
+        // Populate Razorpay Live/Test Mode & Store Settlement fields
+        const rzpBadge = document.getElementById('lblRazorpayModeBadge');
+        if (rzpBadge) {
+          if (shop.razorpayMode === 'live') {
+            rzpBadge.textContent = '🟢 LIVE MODE (' + (shop.razorpayKeyId || '') + ')';
+            rzpBadge.style.background = '#dcfce7';
+            rzpBadge.style.color = '#15803d';
+          } else if (shop.razorpayMode === 'test') {
+            rzpBadge.textContent = '🟡 TEST MODE (' + (shop.razorpayKeyId || '') + ')';
+            rzpBadge.style.background = '#fef3c7';
+            rzpBadge.style.color = '#92400e';
+          } else {
+            rzpBadge.textContent = '⚪ CASH ONLY (Razorpay Not Set)';
+            rzpBadge.style.background = '#f1f5f9';
+            rzpBadge.style.color = '#475569';
+          }
+        }
+        const inpKeyId = document.getElementById('inpRzpKeyId');
+        if (inpKeyId && document.activeElement !== inpKeyId && shop.razorpayKeyId !== undefined) {
+          inpKeyId.value = shop.razorpayKeyId || '';
+        }
+        const inpKeySec = document.getElementById('inpRzpKeySecret');
+        if (inpKeySec && document.activeElement !== inpKeySec && !inpKeySec.value && shop.hasRazorpay) {
+          inpKeySec.placeholder = '•••••••••••• (Saved)';
+        }
+        const inpLinked = document.getElementById('inpRzpLinkedAcc');
+        if (inpLinked && document.activeElement !== inpLinked && shop.razorpayLinkedAccountId !== undefined) {
+          inpLinked.value = shop.razorpayLinkedAccountId || '';
+        }
+        const inpVpa = document.getElementById('inpShopUpiVpa');
+        if (inpVpa && document.activeElement !== inpVpa && shop.upiVpa !== undefined) {
+          inpVpa.value = shop.upiVpa || '';
+        }
+
+        const isPhysical = (shop.dispatchMode !== 'simulation');
+        const txtDisp = document.getElementById('lblDispatchModeText');
+        if (txtDisp) {
+          txtDisp.textContent = isPhysical ? `● LIVE PHYSICAL PRINT (${shop.activeQueueName || 'Default'})` : '○ SAFE SIMULATION MODE (No physical paper)';
+          txtDisp.style.color = isPhysical ? '#15803d' : '#b45309';
+        }
+
+        cachedOrders = data.orders || [];
+        renderOrdersTable(cachedOrders);
+        renderOrdersMobileCards(cachedOrders);
+        renderAuditTable(data.recentAuditEvents || []);
+
+        // Pending approval badge count
+        const currentApprovalIds = new Set((data.orders || []).filter(o => o.state === 'paid_awaiting_approval').map(o => o.id));
+        const pendingCount = currentApprovalIds.size;
+        const tabBadge = document.getElementById('tabBadgeOrders');
+        if (tabBadge) {
+          tabBadge.textContent = pendingCount;
+          tabBadge.style.display = pendingCount > 0 ? 'inline-block' : 'none';
+        }
+
+        if (knownPaidApprovalIds !== null) {
+          let hasNew = false;
+          currentApprovalIds.forEach(id => {
+            if (!knownPaidApprovalIds.has(id)) hasNew = true;
+          });
+          if (hasNew) playApprovalChime();
+        }
+        knownPaidApprovalIds = currentApprovalIds;
+
+        document.title = (pendingCount > 0 ? `(${pendingCount}) 🔔 ` : '') + 'PrintAway Admin — Operations Hub';
+      } catch (e) {
+        console.error(e);
+      }
+    }
+
+    function badgeClass(state) {
+      if (state === 'paid_awaiting_approval') return 'badge badge-approval';
+      if (state === 'ready_for_pickup' || state === 'collected') return 'badge badge-ready';
+      if (state === 'submitted_to_spooler' || state === 'queued' || state === 'rendering') return 'badge badge-spooler';
+      if (state === 'reconciliation_required' || state === 'refunded' || state === 'on_hold') return 'badge badge-danger';
+      return 'badge';
+    }
+
+    function getOrderRowColor(o) {
+      const isCashPending = (o.paymentStatus === 'cash_at_counter');
+      const isOnlinePaid = (o.paymentStatus === 'verified' || o.paymentStatus === 'paid') && (o.gatewayProvider !== 'CASH_COUNTER');
+
+      if (isCashPending) {
+        return {
+          rowStyle: 'background-color: #fef9c3 !important; border-left: 6px solid #eab308;',
+          cardStyle: 'background-color: #fef9c3; border-left: 6px solid #eab308; border-color: #fde047;'
+        };
+      } else if (o.state === 'paid_awaiting_approval' && isOnlinePaid) {
+        return {
+          rowStyle: 'background-color: #fefce8 !important; border-left: 6px solid #facc15;',
+          cardStyle: 'background-color: #fefce8; border-left: 6px solid #facc15; border-color: #fef08a;'
+        };
+      } else if (o.state === 'queued' || o.state === 'submitted_to_spooler' || o.state === 'rendering') {
+        return {
+          rowStyle: 'background-color: #eff6ff !important; border-left: 6px solid #3b82f6;',
+          cardStyle: 'background-color: #eff6ff; border-left: 6px solid #3b82f6; border-color: #bfdbfe;'
+        };
+      } else if (o.state === 'ready_for_pickup') {
+        return {
+          rowStyle: 'background-color: #f0fdf4 !important; border-left: 6px solid #22c55e;',
+          cardStyle: 'background-color: #f0fdf4; border-left: 6px solid #22c55e; border-color: #bbf7d0;'
+        };
+      } else if (o.state === 'collected') {
+        return {
+          rowStyle: 'background-color: #ffffff; border-left: 4px solid #cbd5e1; opacity: 0.92;',
+          cardStyle: 'background-color: #ffffff; border-left: 4px solid #cbd5e1;'
+        };
+      } else if (o.state === 'reconciliation_required' || o.state === 'failed' || o.state === 'on_hold') {
+        return {
+          rowStyle: 'background-color: #fef2f2 !important; border-left: 6px solid #ef4444;',
+          cardStyle: 'background-color: #fef2f2; border-left: 6px solid #ef4444; border-color: #fecaca;'
+        };
+      }
+      return { rowStyle: '', cardStyle: '' };
+    }
+
+    function renderOrdersTable(orders) {
+      const tbody = document.getElementById('ordersTableBody');
+      if (!tbody) return;
+      if (!orders.length) {
+        tbody.innerHTML = '<tr><td colspan="6" style="text-align:center;color:var(--muted);padding:24px;">No orders matching filter.</td></tr>';
+        return;
+      }
+      tbody.innerHTML = orders.map(o => {
+        let actions = '';
+        const isColor = o.colorMode === 'color';
+        const colorBadge = isColor ? '<span class="badge badge-color">🎨 Color</span>' : '<span class="badge badge-bw">⚫ B&amp;W</span>';
+        const nUp = (o.pagesPerSheet && o.pagesPerSheet > 1) ? ` | ${o.pagesPerSheet}-Up` : '';
+        const isCashPending = (o.paymentStatus === 'cash_at_counter');
+        const isCashVerified = (o.gatewayProvider === 'CASH_COUNTER' && o.paymentStatus === 'verified');
+        const amtFormatted = Number(o.totalAmountInr).toFixed(2);
+        const { rowStyle } = getOrderRowColor(o);
+
+        if (o.state === 'paid_awaiting_approval' || o.state === 'on_hold' || o.state === 'awaiting_payment') {
+          if (isCashPending || o.state === 'awaiting_payment') {
+            actions += `<button class="btn btn-success" style="margin:2px;background:#059669;" onclick="approveCashOrder(${o.id}, '${amtFormatted}', '${o.orderCode}')">💵 Cash Received (₹${amtFormatted}) — Approve &amp; Print</button>`;
+          } else {
+            actions += `<button class="btn btn-success" style="margin:2px;" onclick="orderAction(${o.id}, 'approve', {reason:'Approved at counter'})">✓ Approve &amp; Print</button>`;
+          }
+          actions += `<button class="btn btn-secondary" style="margin:2px;" onclick="openOverrideModal(${o.id})">⚙️ Edit Print Settings</button>`;
+          if (o.state === 'paid_awaiting_approval') {
+            actions += `<button class="btn btn-warn" style="margin:2px;" onclick="orderAction(${o.id}, 'hold', {reason:'Pending customer check'})">Hold</button>`;
+          }
+          if (o.state !== 'awaiting_payment') {
+            actions += `<button class="btn btn-danger" style="margin:2px;" onclick="orderAction(${o.id}, 'reject', {reason:'Rejected by admin; refund issued'})">Reject / Cancel</button>`;
+          } else {
+            actions += `<button class="btn btn-danger" style="margin:2px;" onclick="orderAction(${o.id}, 'cancel', {reason:'Cancelled unpaid order'})">Cancel</button>`;
+          }
+        } else if (o.state === 'queued') {
+          actions += `<button class="btn btn-danger" style="margin:2px;" onclick="orderAction(${o.id}, 'cancel', {reason:'Cancelled before print'})">Cancel Job</button>`;
+        } else if (o.state === 'submitted_to_spooler') {
+          actions += `<button class="btn btn-success" style="margin:2px;" onclick="orderAction(${o.id}, 'ready', {})">✓ Confirm Physical Pages Ready</button>`;
+        } else if (o.state === 'ready_for_pickup') {
+          actions += `<button class="btn btn-primary" style="margin:2px;" onclick="orderAction(${o.id}, 'collected', {pickupCode: ''})">✓ Hand Over &amp; Purge PDF</button>`;
+        } else if (o.state === 'reconciliation_required' || o.state === 'failed') {
+          actions += `<button class="btn btn-success" style="margin:2px;" onclick="orderAction(${o.id}, 'reconcile', {resolutionAction:'confirm_printed', reason:'Spooler output verified on tray'})">Confirm Printed</button>`;
+          actions += `<button class="btn btn-warn" style="margin:2px;" onclick="orderAction(${o.id}, 'reconcile', {resolutionAction:'authorize_reprint', reason:'Tray empty; safe reprint authorized'})">Authorize Reprint</button>`;
+          actions += `<button class="btn btn-secondary" style="margin:2px;" onclick="openOverrideModal(${o.id})">⚙️ Adjust Settings</button>`;
+        }
+
+        let payBadgeHtml = '';
+        if (isCashPending) {
+          payBadgeHtml = `<span class="badge" style="background:#fef3c7;color:#92400e;font-weight:800;border:1px solid #f59e0b;">💵 Cash at Counter (Collect ₹${amtFormatted})</span>`;
+        } else if (isCashVerified) {
+          payBadgeHtml = `<span class="badge" style="background:#dcfce7;color:#15803d;font-weight:700;">💵 Cash Received (₹${amtFormatted})</span>`;
+        } else if (o.paymentStatus === 'verified' || o.paymentStatus === 'paid') {
+          payBadgeHtml = `<span class="badge" style="background:#dcfce7;color:#15803d;font-weight:700;">💳 Paid Online (₹${amtFormatted})</span>`;
+        } else {
+          payBadgeHtml = `<span class="badge">${o.paymentStatus}</span>`;
+        }
+
+        return `<tr style="${rowStyle}">
+          <td>
+            <div style="display:flex;align-items:center;gap:5px;">
+              <strong>${o.orderCode}</strong>
+              <span class="badge" style="background:#f1f5f9;color:#475569;font-size:0.68rem;padding:1px 5px;">${o.shopSlug || ''}</span>
+            </div>
+            <span style="font-size:0.75rem;color:var(--muted);">${o.createdAtIst}</span>
+          </td>
+          <td>
+            <strong>${o.customerName || 'Walk-in Customer'}</strong><br/>
+            <span style="font-size:0.78rem;color:var(--muted);">File: ${o.fileName} ${o.fileDeleted ? '[Deleted]' : ''}</span><br/>
+            <span style="font-size:0.74rem;color:var(--muted);">SHA256: <code>${o.sha256Prefix}</code></span>
+            ${!o.fileDeleted ? `<div style="margin-top:4px;"><button class="btn btn-secondary" style="font-size:0.72rem;padding:2px 8px;" onclick="previewOrderFile(${o.id}, '${(o.fileName || 'document.pdf').replace(/'/g, "\\'")}', '${o.orderCode}')">👁️ Preview PDF</button></div>` : ''}
+          </td>
+          <td>
+            <div>${colorBadge} <strong>${o.paperSize || 'A4'}</strong>${nUp} | <strong>${o.duplexMode}</strong></div>
+            <div style="font-size:0.75rem;color:#334155;margin-top:2px;">🖨️ Target Printer: <strong>${o.targetQueueName || 'Auto-Route'}</strong></div>
+            <div style="font-size:0.78rem;color:var(--muted);margin-top:2px;">
+              Pages: <strong>${o.pageRange}</strong> (${o.selectedPages}/${o.documentPages}p) × <strong>${o.copies} copy</strong>
+            </div>
+            <div style="font-size:0.8rem;margin-top:2px;">
+              <strong>${o.printedSides} sides / ${o.physicalSheets} physical sheets</strong> &rarr; <strong style="color:var(--primary);">₹${amtFormatted}</strong>
+            </div>
+          </td>
+          <td>
+            ${payBadgeHtml}<br/>
+            ${o.gatewayPaymentId ? `<span style="font-size:0.72rem;color:#475569;display:block;word-break:break-all;">${o.gatewayPaymentId}</span>` : ''}
+          </td>
+          <td>
+            <span class="${badgeClass(o.state)}">${o.state}</span><br/>
+            ${o.windowsSpoolerJobId ? `<span style="font-size:0.76rem;color:#1e40af;">WinSpooler Job #${o.windowsSpoolerJobId}</span><br/>` : ''}
+            ${o.holdOrRejectReason ? `<div style="font-size:0.75rem;color:#b91c1c;margin-top:2px;">Note: ${o.holdOrRejectReason}</div>` : ''}
+          </td>
+          <td>${actions || '<span style="color:var(--muted);font-size:0.78rem;">No action needed</span>'}</td>
+        </tr>`;
+      }).join('');
+    }
+
+    function renderOrdersMobileCards(orders) {
+      const container = document.getElementById('ordersCardsMobile');
+      if (!container) return;
+      if (!orders.length) {
+        container.innerHTML = '<div style="text-align:center;color:var(--muted);padding:24px;background:#fff;border-radius:10px;border:1px solid #cbd5e1;">No orders matching filter.</div>';
+        return;
+      }
+      container.innerHTML = orders.map(o => {
+        let actions = '';
+        const isColor = o.colorMode === 'color';
+        const colorBadge = isColor ? '<span class="badge badge-color">🎨 Color</span>' : '<span class="badge badge-bw">⚫ B&amp;W</span>';
+        const nUp = (o.pagesPerSheet && o.pagesPerSheet > 1) ? ` | ${o.pagesPerSheet}-Up` : '';
+        const isCashPending = (o.paymentStatus === 'cash_at_counter');
+        const isCashVerified = (o.gatewayProvider === 'CASH_COUNTER' && o.paymentStatus === 'verified');
+        const amtFormatted = Number(o.totalAmountInr).toFixed(2);
+        const { cardStyle } = getOrderRowColor(o);
+
+        if (o.state === 'paid_awaiting_approval' || o.state === 'on_hold' || o.state === 'awaiting_payment') {
+          if (isCashPending || o.state === 'awaiting_payment') {
+            actions += `<button class="btn btn-success" style="background:#059669;padding:12px;" onclick="approveCashOrder(${o.id}, '${amtFormatted}', '${o.orderCode}')">💵 Cash Received (₹${amtFormatted}) — Approve &amp; Print</button>`;
+          } else {
+            actions += `<button class="btn btn-success" style="padding:12px;" onclick="orderAction(${o.id}, 'approve', {reason:'Approved at counter'})">✓ Approve &amp; Print</button>`;
+          }
+          actions += `<button class="btn btn-secondary" onclick="openOverrideModal(${o.id})">⚙️ Edit Print Settings</button>`;
+          if (o.state === 'paid_awaiting_approval') {
+            actions += `<button class="btn btn-warn" onclick="orderAction(${o.id}, 'hold', {reason:'Pending customer check'})">Hold</button>`;
+          }
+          if (o.state !== 'awaiting_payment') {
+            actions += `<button class="btn btn-danger" onclick="orderAction(${o.id}, 'reject', {reason:'Rejected by admin; refund issued'})">Reject / Cancel</button>`;
+          } else {
+            actions += `<button class="btn btn-danger" onclick="orderAction(${o.id}, 'cancel', {reason:'Cancelled unpaid order'})">Cancel</button>`;
+          }
+        } else if (o.state === 'queued') {
+          actions += `<button class="btn btn-danger" onclick="orderAction(${o.id}, 'cancel', {reason:'Cancelled before print'})">Cancel Job</button>`;
+        } else if (o.state === 'submitted_to_spooler') {
+          actions += `<button class="btn btn-success" style="padding:12px;" onclick="orderAction(${o.id}, 'ready', {})">✓ Confirm Physical Pages Ready</button>`;
+        } else if (o.state === 'ready_for_pickup') {
+          actions += `<button class="btn btn-primary" style="padding:12px;" onclick="orderAction(${o.id}, 'collected', {pickupCode: ''})">✓ Hand Over &amp; Purge PDF</button>`;
+        } else if (o.state === 'reconciliation_required' || o.state === 'failed') {
+          actions += `<button class="btn btn-success" onclick="orderAction(${o.id}, 'reconcile', {resolutionAction:'confirm_printed', reason:'Spooler output verified on tray'})">Confirm Printed</button>`;
+          actions += `<button class="btn btn-warn" onclick="orderAction(${o.id}, 'reconcile', {resolutionAction:'authorize_reprint', reason:'Tray empty; safe reprint authorized'})">Authorize Reprint</button>`;
+          actions += `<button class="btn btn-secondary" onclick="openOverrideModal(${o.id})">⚙️ Adjust Settings</button>`;
+        }
+
+        let payBadgeHtml = '';
+        if (isCashPending) {
+          payBadgeHtml = `<span class="badge" style="background:#fef3c7;color:#92400e;font-weight:800;border:1px solid #f59e0b;">💵 Cash at Counter (Collect ₹${amtFormatted})</span>`;
+        } else if (isCashVerified) {
+          payBadgeHtml = `<span class="badge" style="background:#dcfce7;color:#15803d;font-weight:700;">💵 Cash Received (₹${amtFormatted})</span>`;
+        } else if (o.paymentStatus === 'verified' || o.paymentStatus === 'paid') {
+          payBadgeHtml = `<span class="badge" style="background:#dcfce7;color:#15803d;font-weight:700;">💳 Paid Online (₹${amtFormatted})</span>`;
+        } else {
+          payBadgeHtml = `<span class="badge">${o.paymentStatus}</span>`;
+        }
+
+        return `<div class="mobile-order-card" style="${cardStyle}">
+          <div class="moc-top">
+            <div class="moc-code-wrap">
+              <span class="moc-code">${o.orderCode}</span>
+              <span class="moc-shop-badge">${o.shopSlug || ''}</span>
+            </div>
+            <span class="${badgeClass(o.state)}">${o.state}</span>
+          </div>
+          <div class="moc-time">${o.createdAtIst}</div>
+
+          <div class="moc-customer">
+            <strong>${o.customerName || 'Walk-in Customer'}</strong>
+            <span class="moc-file">📄 ${o.fileName} ${o.fileDeleted ? '[Deleted]' : ''}</span>
+            ${!o.fileDeleted ? `<div style="margin-top:6px;"><button class="btn btn-secondary" style="font-size:0.76rem;padding:4px 10px;" onclick="previewOrderFile(${o.id}, '${(o.fileName || 'document.pdf').replace(/'/g, "\\'")}', '${o.orderCode}')">👁️ Preview PDF</button></div>` : ''}
+          </div>
+
+          <div class="moc-spec">
+            ${colorBadge} <strong>${o.paperSize || 'A4'}</strong>${nUp} | <strong>${o.duplexMode}</strong>
+            <div class="moc-pages">Pages: <strong>${o.pageRange}</strong> (${o.selectedPages}/${o.documentPages}p) × <strong>${o.copies} copy</strong></div>
+            <div class="moc-cost"><strong>${o.printedSides} sides / ${o.physicalSheets} sheets</strong> &rarr; <span class="moc-amount">₹${amtFormatted}</span></div>
+            <div class="moc-queue">🖨️ Queue: <strong>${o.targetQueueName || 'Auto-Route'}</strong></div>
+          </div>
+
+          <div class="moc-payment">
+            ${payBadgeHtml}
+            ${o.gatewayPaymentId ? `<div class="moc-pay-id">${o.gatewayPaymentId}</div>` : ''}
+          </div>
+
+          ${o.windowsSpoolerJobId ? `<div class="moc-spooler">WinSpooler Job #${o.windowsSpoolerJobId}</div>` : ''}
+          ${o.holdOrRejectReason ? `<div class="moc-reject-reason">⚠️ Note: ${o.holdOrRejectReason}</div>` : ''}
+
+          <div class="moc-actions">
+            ${actions || '<div style="color:var(--muted);font-size:0.8rem;text-align:center;">No action needed</div>'}
+          </div>
+        </div>`;
+      }).join('');
+    }
+
+    function renderAuditTable(events) {
+      const tbody = document.getElementById('auditTableBody');
+      if (!tbody) return;
+      tbody.innerHTML = events.map(e => `<tr>
+        <td style="white-space:nowrap;font-family:monospace;font-size:0.75rem;">${e.created_at_utc}</td>
+        <td>${e.order_id || '-'}</td>
+        <td>${e.actor_type}:${e.actor_name}</td>
+        <td><strong>${e.event_type}</strong></td>
+        <td>${e.from_state || ''} &rarr; ${e.to_state || ''}</td>
+        <td style="font-size:0.78rem;color:var(--muted);">${e.details}</td>
+      </tr>`).join('');
+    }
+
+    function openOverrideModal(orderId) {
+      const o = cachedOrders.find(x => x.id === orderId);
+      if (!o) return;
+      document.getElementById('inpOvOrderId').value = o.id;
+      document.getElementById('lblOvOrderCode').textContent = o.orderCode;
+      document.getElementById('inpOvPageRange').value = o.pageRange || 'all';
+      document.getElementById('inpOvCopies').value = o.copies || 1;
+      document.getElementById('inpOvColorMode').value = o.colorMode === 'color' ? 'color' : 'bw';
+      document.getElementById('inpOvDuplexMode').value = o.duplexMode || 'OneSided';
+      document.getElementById('inpOvPaperSize').value = o.paperSize || 'A4';
+      document.getElementById('inpOvPagesPerSheet').value = o.pagesPerSheet || 1;
+      if (document.getElementById('inpOvTargetQueue')) document.getElementById('inpOvTargetQueue').value = o.target_queue_name || '';
+      document.getElementById('modalOverride').classList.remove('hidden');
+    }
+
+    function closeOverrideModal() {
+      document.getElementById('modalOverride').classList.add('hidden');
+    }
+
+    async function submitOverrideSettings() {
+      const orderId = document.getElementById('inpOvOrderId').value;
+      const pageRange = document.getElementById('inpOvPageRange').value;
+      const copies = parseInt(document.getElementById('inpOvCopies').value || '1', 10);
+      const colorMode = document.getElementById('inpOvColorMode').value;
+      const duplexMode = document.getElementById('inpOvDuplexMode').value;
+      const paperSize = document.getElementById('inpOvPaperSize').value;
+      const pagesPerSheet = parseInt(document.getElementById('inpOvPagesPerSheet').value || '1', 10);
+      const targetQueueName = document.getElementById('inpOvTargetQueue') ? document.getElementById('inpOvTargetQueue').value : '';
+
+      showNotice(null);
+      try {
+        const res = await fetch(apiUrl(`/api/admin/orders/${orderId}/override-settings`), {
+          method: 'POST',
+          headers: adminHeaders(),
+          body: JSON.stringify({ pageRange, copies, colorMode, duplexMode, paperSize, pagesPerSheet, targetQueueName, collate: true })
+        });
+        const data = await res.json();
+        if (!res.ok || data.error) {
+          showNotice(data.message || 'Override failed', true);
+          return;
+        }
+        closeOverrideModal();
+        showNotice(`Order #${orderId} settings updated: ${data.colorMode.toUpperCase()} | Pages: ${data.pageRange} (${data.selectedPages}p) × ${data.copies} copy &rarr; ${data.printedSides} sides / ${data.physicalSheets} sheets`, false);
+        await loadDashboard();
+      } catch (e) {
+        showNotice('Override error: ' + e.message, true);
+      }
+    }
+
+    async function orderAction(orderId, action, payload) {
+      showNotice(null);
+      try {
+        const res = await fetch(apiUrl(`/api/admin/orders/${orderId}/${action}`), {
+          method: 'POST',
+          headers: adminHeaders(),
+          body: JSON.stringify(payload || {})
+        });
+        const data = await res.json();
+        if (!res.ok || data.error) {
+          showNotice(data.message || 'Action failed', true);
+          return;
+        }
+        showNotice(`Order #${orderId} action '${action}' succeeded -> state: ${data.state}`, false);
+        await loadDashboard();
+      } catch (e) {
+        showNotice('Error: ' + e.message, true);
+      }
+    }
+
+    async function setDispatchMode(mode) {
+      showNotice(null);
+      try {
+        const res = await fetch(apiUrl('/api/admin/printers/dispatch-mode'), {
+          method: 'POST',
+          headers: adminHeaders(),
+          body: JSON.stringify({ mode: mode })
+        });
+        const data = await res.json();
+        if (!res.ok || data.error) {
+          showNotice(data.message || 'Failed to update dispatch mode', true);
+          return;
+        }
+        showNotice('Dispatch mode updated to: ' + data.dispatchMode.toUpperCase(), false);
+        await loadDashboard();
+      } catch (e) {
+        showNotice('Error: ' + e.message, true);
+      }
+    }
+
+    async function approveCashOrder(orderId, amountFormatted, orderCode) {
+      await orderAction(orderId, 'approve', {
+        reason: `CASH_RECEIVED_AT_COUNTER (₹${amountFormatted}) — Approved by store admin`
+      });
+    }
+
+    async function printBlankTestPage() {
+      const btn = document.getElementById('btnTestBlank');
+      const origText = btn ? btn.innerHTML : '';
+      if (btn) {
+        btn.disabled = true;
+        btn.innerHTML = '⏳ Dispatching 1 Blank Test Page...';
+      }
+      showNotice(null);
+      try {
+        const res = await fetch(apiUrl('/api/admin/printers/test-blank'), {
+          method: 'POST',
+          headers: adminHeaders(),
+          body: JSON.stringify({})
+        });
+        const data = await res.json();
+        if (res.ok && data.success) {
+          showNotice(data.message, false);
+        } else {
+          showNotice(data.message || data.errorMessage || 'Failed to print blank test page', true);
+        }
+        await loadDashboard();
+      } catch (err) {
+        showNotice('Blank test print error: ' + err.message, true);
+      } finally {
+        if (btn) {
+          btn.disabled = false;
+          btn.innerHTML = origText;
+        }
+      }
+    }
+
+    async function submitChangePassword() {
+      const cur = document.getElementById('inpCurPass').value;
+      const next = document.getElementById('inpNewPass').value;
+      const conf = document.getElementById('inpConfPass').value;
+
+      if (!cur || !next) {
+        alert('Please enter your current and new password.');
+        return;
+      }
+      if (next !== conf) {
+        alert('New passwords do not match.');
+        return;
+      }
+      if (next.length < 6) {
+        alert('New password must be at least 6 characters.');
+        return;
+      }
+
+      showNotice(null);
+      try {
+        const res = await fetch(apiUrl('/api/admin/change-password'), {
+          method: 'POST',
+          headers: adminHeaders(),
+          body: JSON.stringify({ currentPassword: cur, newPassword: next })
+        });
+        const data = await res.json();
+        if (res.ok && data.success) {
+          alert('Store password updated successfully! Please note down your new password.');
+          document.getElementById('inpCurPass').value = '';
+          document.getElementById('inpNewPass').value = '';
+          document.getElementById('inpConfPass').value = '';
+          showNotice('Store counter password updated successfully.', false);
+        } else {
+          alert('Password update failed: ' + (data.message || 'Unknown error'));
+        }
+      } catch (e) {
+        alert('Error changing password: ' + e.message);
+      }
+    }
+
+    async function savePaymentSettlementConfig() {
+      showNotice(null);
+      const razorpayKeyId = document.getElementById('inpRzpKeyId') ? document.getElementById('inpRzpKeyId').value.trim() : '';
+      const razorpayKeySecret = document.getElementById('inpRzpKeySecret') ? document.getElementById('inpRzpKeySecret').value.trim() : '';
+      const razorpayLinkedAccountId = document.getElementById('inpRzpLinkedAcc') ? document.getElementById('inpRzpLinkedAcc').value.trim() : '';
+      const upiVpa = document.getElementById('inpShopUpiVpa') ? document.getElementById('inpShopUpiVpa').value.trim() : '';
+
+      try {
+        const res = await fetch(apiUrl('/api/admin/payments/config'), {
+          method: 'POST',
+          headers: adminHeaders(),
+          body: JSON.stringify({
+            razorpayKeyId,
+            razorpayKeySecret,
+            razorpayLinkedAccountId,
+            upiVpa
+          })
+        });
+        const data = await res.json();
+        if (!res.ok || data.error) {
+          showNotice(data.message || 'Failed to save payment gateway config', true);
+          return;
+        }
+        if (document.getElementById('inpRzpKeySecret')) {
+          document.getElementById('inpRzpKeySecret').value = '';
+        }
+        showNotice(`Payment & Settlement configuration saved! Active Mode: ${(data.razorpayMode || 'disabled').toUpperCase()} (${data.razorpayKeyId || 'Cash Only'})`, false);
+        await loadDashboard();
+      } catch (e) {
+        showNotice('Error saving payment config: ' + e.message, true);
+      }
+    }
+
+    async function updateControls(payload) {
+      showNotice(null);
+      try {
+        const res = await fetch(apiUrl('/api/admin/printers/controls'), {
+          method: 'POST',
+          headers: adminHeaders(),
+          body: JSON.stringify(payload)
+        });
+        const data = await res.json();
+        if (!res.ok || data.error) {
+          showNotice(data.message || 'Failed to update controls', true);
+          return;
+        }
+        showNotice('Updated shop/printer controls: ' + data.statusReason, false);
+        await loadDashboard();
+      } catch (e) {
+        showNotice('Error: ' + e.message, true);
+      }
+    }
+
+    async function saveHardwareCapabilities() {
+      const supportsColor = document.getElementById('chkSupportsColor').checked;
+      const supportsDuplex = document.getElementById('chkSupportsDuplex').checked;
+      const supportsPageRange = document.getElementById('chkSupportsPageRange').checked;
+      const allowedPaperSizes = document.getElementById('inpAllowedPapers').value;
+      const bwQueueName = document.getElementById('selBwQueueSwitch') ? document.getElementById('selBwQueueSwitch').value : undefined;
+      const colorQueueName = document.getElementById('selColorQueueSwitch') ? document.getElementById('selColorQueueSwitch').value : undefined;
+      const shopId = document.getElementById('inpShopId') ? document.getElementById('inpShopId').value.trim() : undefined;
+      const shopName = document.getElementById('inpShopName') ? document.getElementById('inpShopName').value.trim() : undefined;
+      await updateControls({ supportsColor, supportsDuplex, supportsPageRange, allowedPaperSizes, bwQueueName, colorQueueName, shopId, shopName });
+    }
+
+    async function saveTargetQueueSelection() {
+      const selQueue = document.getElementById('selQueueSwitch').value;
+      if (!selQueue) return;
+      await updateControls({ activeQueueName: selQueue });
+    }
+
+    async function loadLiveWindowsQueues() {
+      try {
+        const res = await fetch(apiUrl('/api/admin/printers'), { headers: adminHeaders() });
+        const data = await res.json();
+        const box = document.getElementById('liveQueuesBox');
+        const selSwitch = document.getElementById('selQueueSwitch');
+        const selBw = document.getElementById('selBwQueueSwitch');
+        const selColor = document.getElementById('selColorQueueSwitch');
+        const selOvTarget = document.getElementById('inpOvTargetQueue');
+        const optHtml = '<option value="">(Use Primary / Smart Auto-Route)</option>' + (data.liveWindowsQueues || []).map(q => `<option value="${q.QueueName}">${q.QueueName} [${q.PortName}]</option>`).join('');
+        const selLiveBw = document.getElementById('selLiveBwQueue');
+        const selLiveColor = document.getElementById('selLiveColorQueue');
+        if (selBw) selBw.innerHTML = optHtml;
+        if (selColor) selColor.innerHTML = optHtml;
+        if (selLiveBw) selLiveBw.innerHTML = optHtml;
+        if (selLiveColor) selLiveColor.innerHTML = optHtml;
+        if (selOvTarget) selOvTarget.innerHTML = optHtml;
+
+        if (selSwitch) {
+          selSwitch.innerHTML = (data.liveWindowsQueues || []).map(q => {
+            const isAct = (q.QueueName === data.activeVerifiedQueue);
+            return `<option value="${q.QueueName}" ${isAct ? 'selected' : ''}>${q.QueueName} [${q.PortName}]</option>`;
+          }).join('');
+        }
+
+        if (box) {
+          const list = (data.liveWindowsQueues || []).map(q =>
+            `<div style="padding:4px 0;border-bottom:1px dashed #cbd5e1;">
+              <strong>${q.QueueName}</strong> [${q.PortName}] — Paper: <strong>${q.DefaultPaperSize}</strong> | DuplexCapable: ${q.SupportsDuplex} |
+              ${q.IsVirtualExcluded ? '<span style="color:#b91c1c;">Excluded (Virtual)</span>' : (q.QueueName === data.activeVerifiedQueue ? '<span style="color:#15803d;font-weight:700;">★ ACTIVE SELECTED QUEUE</span>' : '<span style="color:#b45309;">Alternative Hardware Queue</span>')}
+            </div>`
+          ).join('');
+          box.innerHTML = list;
+        }
+      } catch (e) {
+        console.error(e);
+      }
+    }
+
+    async function quickUpdatePrinterQueues() {
+      const bw = document.getElementById('selLiveBwQueue') ? document.getElementById('selLiveBwQueue').value : '';
+      const col = document.getElementById('selLiveColorQueue') ? document.getElementById('selLiveColorQueue').value : '';
+      const statusEl = document.getElementById('lblLiveQueueSaveStatus');
+      if (statusEl) statusEl.textContent = 'Saving routing...';
+
+      try {
+        const res = await fetch(apiUrl('/api/admin/shop-controls'), {
+          method: 'PATCH',
+          headers: adminHeaders(),
+          body: JSON.stringify({
+            bwQueueName: bw,
+            colorQueueName: col,
+            activeQueueName: bw || col
+          })
+        });
+        if (res.ok) {
+          if (statusEl) {
+            statusEl.textContent = '✓ Hardware routing updated!';
+            setTimeout(() => { if (statusEl) statusEl.textContent = ''; }, 3000);
+          }
+          await loadDashboard();
+        } else {
+          if (statusEl) statusEl.textContent = 'Failed to update';
+        }
+      } catch (err) {
+        if (statusEl) statusEl.textContent = 'Error saving';
+      }
+    }
+
+    async function saveNewPricingRule() {
+      const simplexPerSideInr = parseFloat(document.getElementById('inpSimplexRate').value);
+      const duplexPerSideInr = parseFloat(document.getElementById('inpDuplexRate').value);
+      const colorSimplexPerSideInr = parseFloat(document.getElementById('inpColorSimplexRate').value);
+      const colorDuplexPerSideInr = parseFloat(document.getElementById('inpColorDuplexRate').value);
+      const minOrderChargeInr = parseFloat(document.getElementById('inpMinOrder').value);
+      const taxPercent = parseFloat(document.getElementById('inpTax').value);
+      try {
+        const res = await fetch(apiUrl('/api/admin/pricing'), {
+          method: 'POST',
+          headers: adminHeaders(),
+          body: JSON.stringify({
+            simplexPerSideInr,
+            duplexPerSideInr,
+            colorSimplexPerSideInr,
+            colorDuplexPerSideInr,
+            minOrderChargeInr,
+            taxPercent
+          })
+        });
+        const data = await res.json();
+        if (!res.ok || data.error) {
+          showNotice(data.message || 'Failed to update pricing', true);
+          return;
+        }
+        showNotice(`Published Price Rule v${data.version} (B&W Simplex ₹${data.simplexPerSideInr}, Color Simplex ₹${data.colorSimplexPerSideInr}/side)`, false);
+        await loadDashboard();
+      } catch (e) {
+        showNotice('Error: ' + e.message, true);
+      }
+    }
+
+    function openProUpgradeModal() {
+      const modal = document.getElementById('modalProUpgrade');
+      if (modal) modal.style.display = 'flex';
+    }
+
+    function closeProUpgradeModal() {
+      const modal = document.getElementById('modalProUpgrade');
+      if (modal) modal.style.display = 'none';
+    }
+
+    async function payProWithRazorpay() {
+      const plan = document.querySelector('input[name="proPlan"]:checked').value;
+      const tier = plan === 'annual' ? 'pro_annual' : 'pro_monthly';
+      const btn = document.getElementById('btnPayProRzp');
+      const origText = btn ? btn.innerHTML : '';
+      if (btn) {
+        btn.innerHTML = '⚡ Initializing Razorpay Checkout...';
+        btn.disabled = true;
+      }
+
+      try {
+        const res = await fetch(apiUrl('/api/saas/upgrade/create-order'), {
+          method: 'POST',
+          headers: adminHeaders(),
+          body: JSON.stringify({ tier: tier })
+        });
+        const data = await res.json();
+        if (!res.ok || data.error) {
+          throw new Error(data.message || 'Failed to initialize Razorpay upgrade order.');
+        }
+
+        const shopName = document.getElementById('inpShopName') ? document.getElementById('inpShopName').value : 'Franchise Partner';
+        const planName = plan === 'annual' ? 'Pro Annual (₹149/mo - ₹1,788/yr)' : 'Pro Monthly (₹249/mo)';
+
+        const options = {
+          key: data.razorpayKeyId,
+          amount: data.amountPaise,
+          currency: 'INR',
+          name: 'PrintAway Cloud SaaS',
+          description: `PrintAway Unlimited Subscription - ${planName}`,
+          order_id: data.razorpayOrderId,
+          prefill: {
+            name: shopName
+          },
+          theme: {
+            color: '#4f46e5'
+          },
+          handler: async function (response) {
+            try {
+              if (btn) btn.innerHTML = 'Verifying Payment & Activating...';
+              const vRes = await fetch(apiUrl('/api/saas/upgrade/verify'), {
+                method: 'POST',
+                headers: adminHeaders(),
+                body: JSON.stringify({
+                  tier: data.tier,
+                  razorpayOrderId: response.razorpay_order_id,
+                  razorpayPaymentId: response.razorpay_payment_id,
+                  razorpaySignature: response.razorpay_signature
+                })
+              });
+              const vData = await vRes.json();
+              if (vRes.ok && vData.status === 'success') {
+                closeProUpgradeModal();
+                alert(`🎉 Congratulations!\n\nYour station has been upgraded to PrintAway Pro Unlimited via Razorpay (Txn: ${response.razorpay_payment_id}).\n\nDaily print quotas have been lifted!`);
+                await loadDashboard();
+              } else {
+                alert('Payment verification notice: ' + (vData.message || 'Check with founder'));
+              }
+            } catch (err) {
+              console.error('Verification error:', err);
+              closeProUpgradeModal();
+              await loadDashboard();
+            }
+          }
+        };
+
+        const rzp = new Razorpay(options);
+        rzp.open();
+      } catch (err) {
+        alert('Could not start Razorpay: ' + err.message);
+      } finally {
+        if (btn) {
+          btn.innerHTML = origText;
+          btn.disabled = false;
+        }
+      }
+    }
+
+    function submitProRequest() {
+      const plan = document.querySelector('input[name="proPlan"]:checked').value;
+      const utr = document.getElementById('inpProUtr').value.trim();
+      if (!utr) {
+        alert('Please enter the UPI transaction reference ID / UTR.');
+        return;
+      }
+      alert(`Thank you! Your ${plan === 'annual' ? 'Annual (₹149/mo)' : 'Monthly (₹249/mo)'} Pro activation request (UTR: ${utr}) has been submitted to the PrintAway founder. Your account will be upgraded shortly.`);
+      closeProUpgradeModal();
+    }
+
+    // =========================================================================
+    // ADMIN FILE PREVIEW MODAL + COUNTER MULTI-FILE UPLOAD (SCANDROP WORKFLOW)
+    // =========================================================================
+    let activePreviewBlobUrl = null;
+    let adminBatchItems = [];
+
+    function closeFilePreviewModal() {
+      const modal = document.getElementById('modalFilePreview');
+      const frame = document.getElementById('previewPdfFrame');
+      if (modal) modal.classList.add('hidden');
+      if (frame) {
+        frame.src = 'about:blank';
+        frame.classList.add('hidden');
+      }
+      if (activePreviewBlobUrl) {
+        try { URL.revokeObjectURL(activePreviewBlobUrl); } catch { }
+        activePreviewBlobUrl = null;
+      }
+    }
+
+    async function loadPdfIntoPreviewModal(endpointPath, title, metaText) {
+      const modal = document.getElementById('modalFilePreview');
+      const frame = document.getElementById('previewPdfFrame');
+      const statusBox = document.getElementById('previewStatusBox');
+      const titleEl = document.getElementById('lblPreviewTitle');
+      const metaEl = document.getElementById('lblPreviewMeta');
+      const dlEl = document.getElementById('lnkPreviewDownload');
+
+      closeFilePreviewModal();
+      if (titleEl) titleEl.textContent = title || 'document.pdf';
+      if (metaEl) metaEl.textContent = metaText || 'Fetching PDF from station vault...';
+      if (statusBox) {
+        statusBox.textContent = '⏳ Loading PDF preview from station...';
+        statusBox.classList.remove('hidden');
+      }
+      if (dlEl) dlEl.classList.add('hidden');
+      if (modal) modal.classList.remove('hidden');
+
+      try {
+        const res = await fetch(apiUrl(endpointPath), {
+          method: 'GET',
+          headers: {
+            'X-Admin-Session': adminSessionToken || '',
+            'X-CSRF-Token': adminCsrfToken || ''
+          }
+        });
+        if (!res.ok) {
+          let errText = 'Preview failed (HTTP ' + res.status + ')';
+          try {
+            const errJson = await res.json();
+            if (errJson && errJson.message) errText = errJson.message;
+          } catch { }
+          throw new Error(errText);
+        }
+        const blob = await res.blob();
+        activePreviewBlobUrl = URL.createObjectURL(new Blob([blob], { type: 'application/pdf' }));
+        if (frame) {
+          frame.src = activePreviewBlobUrl;
+          frame.classList.remove('hidden');
+        }
+        if (statusBox) statusBox.classList.add('hidden');
+        if (dlEl) {
+          dlEl.href = activePreviewBlobUrl;
+          dlEl.download = title || 'document.pdf';
+          dlEl.classList.remove('hidden');
+        }
+      } catch (err) {
+        if (statusBox) {
+          statusBox.innerHTML = '<span style="color:#b91c1c;font-weight:700;">Preview unavailable: ' + (err.message || err) + '</span>';
+          statusBox.classList.remove('hidden');
+        }
+      }
+    }
+
+    function previewOrderFile(orderId, fileName, orderCode) {
+      loadPdfIntoPreviewModal(
+        '/api/admin/orders/' + encodeURIComponent(orderId) + '/file',
+        fileName || ('Order_' + orderCode + '.pdf'),
+        'Order Reference: ' + (orderCode || ('#' + orderId))
+      );
+    }
+
+    function previewBatchFile(fileToken, fileName, pageCount) {
+      loadPdfIntoPreviewModal(
+        '/api/admin/files/' + encodeURIComponent(fileToken),
+        fileName || 'counter_file.pdf',
+        'Counter File Preview — ' + (pageCount || '?') + ' page(s)'
+      );
+    }
+
+    async function parseAdminJsonSafe(res, label) {
+      const txt = await res.text();
+      if ((txt || '').trimStart().startsWith('<')) {
+        throw new Error((label || 'Request') + ': Received HTML instead of JSON from station tunnel.');
+      }
+      if (!txt) return {};
+      return JSON.parse(txt);
+    }
+
+    function xhrAdminFormDataPost(fullUrl, formData, onPct) {
+      return new Promise((resolve, reject) => {
+        const xhr = new XMLHttpRequest();
+        xhr.open('POST', fullUrl, true);
+        if (fullUrl.toLowerCase().includes('pinggy')) {
+          xhr.setRequestHeader('X-Pinggy-No-Screen', '1');
+        }
+        xhr.timeout = 90000;
+        xhr.upload.onprogress = (ev) => {
+          if (ev.lengthComputable && typeof onPct === 'function') {
+            onPct(Math.max(1, Math.min(99, Math.round((ev.loaded / ev.total) * 100))));
+          }
+        };
+        xhr.onload = () => {
+          const raw = xhr.responseText || '';
+          if ([502, 503, 504, 530].includes(xhr.status)) {
+            return reject(new Error('Tunnel edge HTTP ' + xhr.status));
+          }
+          if (raw.trimStart().startsWith('<')) {
+            return reject(new Error('Tunnel returned HTML instead of JSON API'));
+          }
+          const parsed = raw ? JSON.parse(raw) : {};
+          if (xhr.status >= 200 && xhr.status < 300 && !parsed.error) return resolve(parsed);
+          return reject(new Error(parsed.message || ('Upload HTTP ' + xhr.status)));
+        };
+        xhr.onerror = () => reject(new Error('Failed to fetch (tunnel connection dropped)'));
+        xhr.ontimeout = () => reject(new Error('Upload timed out'));
+        xhr.send(formData);
+      });
+    }
+
+    async function uploadSingleAdminFileSmart(file, onProgressText) {
+      const buf = new Uint8Array(await file.arrayBuffer());
+      if (buf.byteLength > 50 * 1024 * 1024) {
+        throw new Error('File exceeds 50 MB limit');
+      }
+      const isCloudHosted = window.location.hostname !== 'localhost' && window.location.hostname !== '127.0.0.1';
+      if (isCloudHosted && apiUrl('/api/uploads').startsWith('/api/')) {
+        await autoDiscoverLiveStation(true);
+      }
+
+      const CHUNK_THRESHOLD = 12 * 1024 * 1024;
+      const CHUNK_SIZE = 4 * 1024 * 1024;
+
+      if (buf.byteLength <= CHUNK_THRESHOLD) {
+        if (onProgressText) onProgressText('Uploading...');
+        const fd = new FormData();
+        fd.append('fileName', file.name);
+        fd.append('file', new Blob([buf], { type: file.type || 'application/octet-stream' }), file.name);
+        try {
+          return await xhrAdminFormDataPost(
+            apiUrl('/api/uploads?filename=' + encodeURIComponent(file.name)),
+            fd,
+            (pct) => { if (onProgressText) onProgressText(`Uploading ${pct}%`); }
+          );
+        } catch (err) {
+          if (isCloudHosted) {
+            await autoDiscoverLiveStation(true);
+            const fdRetry = new FormData();
+            fdRetry.append('fileName', file.name);
+            fdRetry.append('file', new Blob([buf], { type: file.type || 'application/octet-stream' }), file.name);
+            return await xhrAdminFormDataPost(
+              apiUrl('/api/uploads?filename=' + encodeURIComponent(file.name)),
+              fdRetry,
+              (pct) => { if (onProgressText) onProgressText(`Uploading ${pct}%`); }
+            );
+          }
+          throw err;
+        }
+      }
+
+      const uploadId = 'adm_' + Date.now() + '_' + Math.random().toString(36).slice(2, 8);
+      const totalChunks = Math.max(1, Math.ceil(buf.byteLength / CHUNK_SIZE));
+      for (let i = 0; i < totalChunks; i++) {
+        const slice = buf.subarray(i * CHUNK_SIZE, Math.min(buf.byteLength, (i + 1) * CHUNK_SIZE));
+        const pct = Math.min(95, Math.round(((i + 1) / totalChunks) * 95));
+        if (onProgressText) onProgressText(`Uploading chunk ${i + 1}/${totalChunks} (${pct}%)`);
+        const fd = new FormData();
+        fd.append('uploadId', uploadId);
+        fd.append('chunkIndex', String(i));
+        fd.append('totalChunks', String(totalChunks));
+        fd.append('chunk', new Blob([slice], { type: 'application/octet-stream' }), file.name);
+        await xhrAdminFormDataPost(
+          apiUrl(`/api/uploads/chunk?uploadId=${encodeURIComponent(uploadId)}&index=${i}&total=${totalChunks}`),
+          fd
+        );
+      }
+
+      if (onProgressText) onProgressText('Finalizing PDF...');
+      const compRes = await fetch(apiUrl('/api/uploads/complete'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'text/plain;charset=UTF-8' },
+        body: JSON.stringify({ uploadId, fileName: file.name, totalChunks })
+      });
+      const compData = await parseAdminJsonSafe(compRes, file.name);
+      if (!compRes.ok || compData.error) throw new Error(compData.message || ('Finalize HTTP ' + compRes.status));
+      return compData;
+    }
+
+    function renderAdminBatchList() {
+      const container = document.getElementById('adminBatchContainer');
+      const listEl = document.getElementById('adminBatchList');
+      const clearBtn = document.getElementById('btnClearBatchQueue');
+      if (!container || !listEl) return;
+
+      if (adminBatchItems.length === 0) {
+        container.classList.add('hidden');
+        if (clearBtn) clearBtn.classList.add('hidden');
+        listEl.innerHTML = '';
+        return;
+      }
+
+      container.classList.remove('hidden');
+      if (clearBtn) clearBtn.classList.remove('hidden');
+
+      listEl.innerHTML = adminBatchItems.map((item, idx) => {
+        const sizeStr = item.sizeBytes >= 1024 * 1024
+          ? (item.sizeBytes / (1024 * 1024)).toFixed(2) + ' MB'
+          : (item.sizeBytes / 1024).toFixed(1) + ' KB';
+
+        let statusBadge = '';
+        if (item.status === 'uploading') {
+          statusBadge = `<span class="badge" style="background:#dbeafe;color:#1e40af;">⏳ ${item.statusText || 'Uploading...'}</span>`;
+        } else if (item.status === 'ready') {
+          statusBadge = `<span class="badge" style="background:#dcfce7;color:#15803d;">✓ Ready (${item.pageCount}p)</span>`;
+        } else if (item.status === 'printed') {
+          statusBadge = `<span class="badge" style="background:#e0e7ff;color:#4338ca;">🖨️ Queued (${item.orderCode})</span>`;
+        } else if (item.status === 'error') {
+          statusBadge = `<span class="badge" style="background:#fee2e2;color:#b91c1c;">✗ ${item.errorMessage || 'Error'}</span>`;
+        }
+
+        const safeName = (item.displayName || item.name).replace(/'/g, "\\'");
+        return `<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;background:#ffffff;border:1px solid #cbd5e1;border-radius:8px;padding:8px 12px;">
+          <div style="min-width:200px;flex:1;">
+            <strong style="font-size:0.84rem;color:#0f172a;">${item.displayName || item.name}</strong>
+            <div style="font-size:0.74rem;color:var(--muted);margin-top:2px;">Size: ${sizeStr}</div>
+          </div>
+          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+            ${statusBadge}
+            ${item.fileToken ? `<button type="button" class="btn btn-secondary" style="font-size:0.74rem;padding:4px 9px;" onclick="previewBatchFile('${item.fileToken}', '${safeName}', ${item.pageCount || 1})">👁️ Preview</button>` : ''}
+            ${item.status === 'ready' ? `<button type="button" class="btn btn-success" style="font-size:0.74rem;padding:4px 9px;" onclick="printSingleBatchItem(${idx})">🖨️ Print</button>` : ''}
+            <button type="button" class="btn btn-secondary" style="font-size:0.74rem;padding:4px 8px;color:#b91c1c;" onclick="removeAdminBatchItem(${idx})">✕</button>
+          </div>
+        </div>`;
+      }).join('');
+    }
+
+    function removeAdminBatchItem(idx) {
+      adminBatchItems.splice(idx, 1);
+      renderAdminBatchList();
+    }
+
+    function clearAdminBatchQueue() {
+      adminBatchItems = [];
+      renderAdminBatchList();
+    }
+
+    async function handleAdminMultiFiles(fileList) {
+      if (!fileList || fileList.length === 0) return;
+      const incoming = Array.from(fileList);
+      const startIdx = adminBatchItems.length;
+      incoming.forEach(f => {
+        adminBatchItems.push({
+          file: f,
+          name: f.name,
+          displayName: f.name,
+          sizeBytes: f.size,
+          status: 'uploading',
+          statusText: 'Waiting...',
+          fileToken: null,
+          pageCount: 0,
+          errorMessage: ''
+        });
+      });
+      renderAdminBatchList();
+
+      for (let i = 0; i < incoming.length; i++) {
+        const entry = adminBatchItems[startIdx + i];
+        if (!entry) continue;
+        try {
+          const uploaded = await uploadSingleAdminFileSmart(entry.file, txt => {
+            entry.statusText = txt;
+            renderAdminBatchList();
+          });
+          entry.status = 'ready';
+          entry.fileToken = uploaded.fileToken;
+          entry.displayName = uploaded.displayName || entry.name;
+          entry.pageCount = uploaded.pageCount || 1;
+          entry.statusText = 'Ready';
+        } catch (err) {
+          entry.status = 'error';
+          entry.errorMessage = err.message || 'Upload failed';
+        }
+        renderAdminBatchList();
+      }
+    }
+
+    async function printSingleBatchItem(idx) {
+      const item = adminBatchItems[idx];
+      if (!item || !item.fileToken || item.status !== 'ready') return;
+      const customerName = (document.getElementById('batchCustomerName') && document.getElementById('batchCustomerName').value.trim()) || 'Walk-in Counter';
+      const colorMode = (document.getElementById('batchColorMode') && document.getElementById('batchColorMode').value) || 'bw';
+      const duplexMode = (document.getElementById('batchDuplexMode') && document.getElementById('batchDuplexMode').value) || 'OneSided';
+      const copies = parseInt((document.getElementById('batchCopies') && document.getElementById('batchCopies').value) || '1', 10) || 1;
+      const autoApprove = !document.getElementById('chkBatchAutoApprove') || document.getElementById('chkBatchAutoApprove').checked;
+
+      try {
+        item.status = 'uploading';
+        item.statusText = 'Creating order...';
+        renderAdminBatchList();
+        const res = await fetch(apiUrl('/api/admin/counter-order'), {
+          method: 'POST',
+          headers: adminHeaders(),
+          body: JSON.stringify({
+            fileToken: item.fileToken,
+            customerName,
+            colorMode,
+            duplexMode,
+            copies,
+            autoApprove
+          })
+        });
+        const data = await parseAdminJsonSafe(res, 'Counter Print');
+        if (!res.ok || data.error) {
+          throw new Error(data.message || ('Order failed HTTP ' + res.status));
+        }
+        item.status = 'printed';
+        item.orderCode = data.orderCode || ('#' + data.orderId);
+        renderAdminBatchList();
+        await loadDashboard();
+      } catch (err) {
+        item.status = 'error';
+        item.errorMessage = err.message || 'Failed to print';
+        renderAdminBatchList();
+      }
+    }
+
+    async function submitAdminBatchPrint() {
+      const readyIndices = [];
+      adminBatchItems.forEach((it, idx) => {
+        if (it.status === 'ready' && it.fileToken) readyIndices.push(idx);
+      });
+      if (readyIndices.length === 0) {
+        showNotice('No ready uploaded files to queue/print.', true);
+        return;
+      }
+      const btn = document.getElementById('btnPrintAllBatch');
+      if (btn) btn.disabled = true;
+      try {
+        for (const idx of readyIndices) {
+          await printSingleBatchItem(idx);
+        }
+        showNotice(`Batch complete: ${readyIndices.length} file(s) sent to print queue.`, false);
+      } finally {
+        if (btn) btn.disabled = false;
+      }
+    }
+
+    // Auto-resume admin session on startup if valid token stored
+    window.addEventListener('DOMContentLoaded', async () => {
+      await loadShopListForLogin();
+      if (adminSessionToken) {
+        try {
+          await autoDiscoverLiveStation();
+          const testRes = await fetch(apiUrl('/api/admin/dashboard?shop=' + encodeURIComponent(getActiveShopId())), {
+            headers: adminHeaders()
+          });
+          if (testRes.ok) {
+            document.getElementById('loginCard').classList.add('hidden');
+            document.getElementById('dashboardContent').classList.remove('hidden');
+            document.getElementById('btnRefreshTop').classList.remove('hidden');
+            document.getElementById('btnLogoutTop').classList.remove('hidden');
+            switchAdminTab(currentAdminTab);
+            await loadLiveWindowsQueues();
+            await loadDashboard();
+            dashTimer = setInterval(loadDashboard, 3000);
+            return;
+          } else {
+            doAdminLogout();
+          }
+        } catch (e) {
+          console.warn('Session resume check skipped:', e);
+        }
+      }
+    });
+  </script>
+</body>
+</html>

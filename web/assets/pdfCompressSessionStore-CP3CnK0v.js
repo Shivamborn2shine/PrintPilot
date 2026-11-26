@@ -1,0 +1,1 @@
+import{Ct as e}from"./index-BjtIi3T1.js";var t=`pdf_compress`,n=null,r={get(){return n},save(e){n=e},clear(){n=null}};e.onDiscard(e=>{e===`pdf_compress`&&r.clear()});export{r as n,t};

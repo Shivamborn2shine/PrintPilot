@@ -1,0 +1,1 @@
+import"./rolldown-runtime-DAXXjFlN.js";import{Jt as e}from"./antd-CL5i3Yw2.js";import{r as t}from"./motion-G-oyy2EH.js";import{t as n}from"./PdfPageThumb-CUtQATtC.js";e();var r=t(),i=({bytes:e,password:t,thumbPx:i=220,className:a,tileClassName:o,onError:s})=>(0,r.jsx)(n,{bytes:e,password:t,thumbPx:i,className:a,tileClassName:o,onError:s});export{i as t};

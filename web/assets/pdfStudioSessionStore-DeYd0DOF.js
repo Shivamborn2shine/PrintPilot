@@ -1,0 +1,1 @@
+import{Ct as e}from"./index-BjtIi3T1.js";import{t}from"./studioCache-C7MvqlDi.js";var n=`pdf_studio`,r=null,i={get(){return r},save(e){r=e},clear(){r=null},sendFiles(e){a=[...a,...e]},takeIncoming(){let e=a;return a=[],e}},a=[];e.onDiscard(e=>{e===`pdf_studio`&&(i.clear(),t.clear())});export{i as n,n as t};
