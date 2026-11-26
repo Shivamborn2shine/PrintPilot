@@ -1,7 +1,7 @@
 {
-  "version": "2.6.3",
-  "releaseDate": "2026-11-18",
-  "releaseNotes": "Cloudflare tunnel works on networks that block trycloudflare.com: when the direct sign-up is blocked the station signs up for its quick tunnel through a PrintAway relay on Vercel, then runs over Cloudflare's normal edge. The watchdog reads cloudflared's own health status instead of opening the public link from the shop PC, so a busy or locally-blocked tunnel is no longer replaced (which changed the customer link). localhost.run is only a backup; the station returns to Cloudflare within 15 minutes. Pinggy tunnel removed. Includes 2.6.2: FormData uploads, parallel tunnel discovery and the Supabase Cloud Relay.",
+  "version": "2.7.0",
+  "releaseDate": "2026-11-26",
+  "releaseNotes": "The PrintAway kiosk converts Word and Excel uploads to PDF on the Windows station and returns the page count for preview. Spreadsheet conversion uses Excel or LibreOffice. PowerPoint conversion uses LibreOffice. Includes the PrintAway counter cockpit, Windows spooler status, and Cloudflare tunnel improvements from 2.6.x. Kiosk orders use payment at the counter.",
   "downloadUrl": "https://raw.githubusercontent.com/Shivamborn2shine/PrintPilot/main/bin/PrintAway.exe",
   "fallbackUrl": "https://printaway-ten.vercel.app/downloads/PrintAway.exe"
 }

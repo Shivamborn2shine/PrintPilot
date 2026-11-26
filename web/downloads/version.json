@@ -1,7 +1,7 @@
 {
   "version": "2.7.0",
   "releaseDate": "2026-11-26",
-  "releaseNotes": "Integrated Kiosk + Desktop Order Cockpit with full white-label rebranding. Added live Windows print spooler queue & cancel API. Spooler status widget in vendor dashboard. Smart cache headers for static assets. WOFF2/OTF/PDF MIME types. Auto-print for verified online orders; counter cash orders gated for staff confirmation. Removed third-party Cloudflare analytics beacon. Rebranded all internal identifiers from Svindo to PrintAway. Product catalog images served locally. Includes all 2.6.x tunnel improvements.",
+  "releaseNotes": "The PrintAway kiosk converts Word and Excel uploads to PDF on the Windows station and returns the page count for preview. Spreadsheet conversion uses Excel or LibreOffice. PowerPoint conversion uses LibreOffice. Includes the PrintAway counter cockpit, Windows spooler status, and Cloudflare tunnel improvements from 2.6.x. Kiosk orders use payment at the counter.",
   "downloadUrl": "https://raw.githubusercontent.com/Shivamborn2shine/PrintPilot/main/bin/PrintAway.exe",
   "fallbackUrl": "https://printaway-ten.vercel.app/downloads/PrintAway.exe"
 }
