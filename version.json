@@ -1,7 +1,7 @@
 {
-  "version": "2.7.0",
+  "version": "2.7.1",
   "releaseDate": "2026-11-26",
-  "releaseNotes": "The PrintAway kiosk converts Word and Excel uploads to PDF on the Windows station and returns the page count for preview. Spreadsheet conversion uses Excel or LibreOffice. PowerPoint conversion uses LibreOffice. Includes the PrintAway counter cockpit, Windows spooler status, and Cloudflare tunnel improvements from 2.6.x. Kiosk orders use payment at the counter.",
+  "releaseNotes": "Hosted customer links now find the shop's registered tunnel and check the station before opening the kiosk. The Windows station has a live activity pane for tunnel, document conversion, and print job events.",
   "downloadUrl": "https://raw.githubusercontent.com/Shivamborn2shine/PrintPilot/main/bin/PrintAway.exe",
   "fallbackUrl": "https://printaway-ten.vercel.app/downloads/PrintAway.exe"
 }

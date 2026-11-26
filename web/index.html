@@ -2,86 +2,7 @@
 <html lang="en" style="background-color: #FFFFFF; color-scheme: light;" data-bs-theme="light">
 
 <head>
-<script>
-(function() {
-  window.__PRINTAWAY_KIOSK_HOST__ = true;
 
-  // If opened at root "/" without a store slug, automatically route to the active PrintAway station slug (or /local-station)
-  if (window.location.pathname === '/' || window.location.pathname === '/index.html') {
-    window.history.replaceState({}, '', '/local-station' + window.location.search);
-  }
-
-  // Redirect all vendor.svindo.com API calls to PrintAway's local/tunnel C# server
-  const LOCAL_ORIGIN = window.location.origin;
-  const origFetch = window.fetch;
-  window.fetch = function(input, init) {
-    let url = typeof input === 'string' ? input : (input && input.url ? input.url : '');
-    if (url.includes('vendor.svindo.com')) {
-      url = url.replace(/https?:\/\/vendor\.svindo\.com/, LOCAL_ORIGIN);
-      input = typeof input === 'string' ? url : new Request(url, input);
-    }
-    return origFetch.call(this, input, init);
-  };
-
-  const origOpen = XMLHttpRequest.prototype.open;
-  XMLHttpRequest.prototype.open = function(method, url, ...rest) {
-    if (typeof url === 'string' && url.includes('vendor.svindo.com')) {
-      url = url.replace(/https?:\/\/vendor\.svindo\.com/, LOCAL_ORIGIN);
-    }
-    return origOpen.call(this, method, url, ...rest);
-  };
-
-  // Floating PrintAway Station Control Bar
-  window.addEventListener('DOMContentLoaded', () => {
-    const bar = document.createElement('div');
-    bar.style.cssText = 'position:fixed;bottom:14px;left:14px;z-index:99999;background:linear-gradient(135deg,#0f172a,#1e293b);color:#fff;padding:10px 14px;border-radius:12px;box-shadow:0 10px 25px rgba(0,0,0,0.35);font-family:system-ui,sans-serif;font-size:12px;display:flex;align-items:center;gap:10px;border:1px solid rgba(56,189,248,0.4);flex-wrap:wrap;';
-    bar.innerHTML = `
-      <span style="display:inline-block;width:8px;height:8px;border-radius:50%;background:#22c55e;box-shadow:0 0 8px #22c55e;"></span>
-      <div>
-        <div style="font-weight:800;color:#38bdf8;">PrintAway Smart Print ATM Engine</div>
-        <div style="opacity:0.8;font-size:11px;">Auto-Print Online Orders • C# Spooler Connected</div>
-      </div>
-      <button id="pa-push-order-btn" style="background:#0284c7;color:#fff;border:none;padding:6px 10px;border-radius:8px;font-weight:700;cursor:pointer;font-size:11px;">
-        ⚡ Instant Auto-Print Test Order
-      </button>
-      <a href="/admin#/orders" target="_blank" style="color:#a5f3fc;text-decoration:underline;font-weight:700;font-size:11px;">
-        Open Desktop Cockpit (/admin) ↗
-      </a>
-      <a href="/classic" style="color:#94a3b8;text-decoration:none;font-size:11px;">
-        Classic UI
-      </a>
-    `;
-    document.body.appendChild(bar);
-
-    document.getElementById('pa-push-order-btn').addEventListener('click', async () => {
-      const btn = document.getElementById('pa-push-order-btn');
-      btn.textContent = 'Dispatching to C# Spooler...';
-      try {
-        const res = await fetch('/api/bridge/push-kiosk-order', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            customer_name: 'PrintAway Kiosk Customer',
-            total_pages: 4,
-            copies: 1,
-            color_mode: 'bw',
-            sides: 'double',
-            paper_size: 'A4',
-            payment_mode: 'online',
-            total_amount: '6.00',
-            file_name: 'PrintAway_AutoPrint_4p.pdf'
-          })
-        });
-        const data = await res.json();
-        btn.textContent = '✅ Auto-Printing Token #' + data.token_number + '!';
-        setTimeout(() => { btn.textContent = '⚡ Instant Auto-Print Test Order'; }, 3500);
-      } catch (e) {
-        btn.textContent = '❌ Error';
-      }
-    });
-  });
-})();
-</script>
 
   <meta charset="UTF-8" />
   <link rel="icon" type="image/png" sizes="48x48" href="/favicon-48x48.png" />
@@ -113,12 +34,91 @@
   <meta name="apple-mobile-web-app-status-bar-style" content="default" />
   <meta name="apple-mobile-web-app-title" content="PrintAway APM" />
   <link rel="apple-touch-icon" href="/apple-touch-icon.png?v=3" />
-  <script type="module" crossorigin src="/assets/index-BBz-7vk5.js"></script>
   <link rel="stylesheet" crossorigin href="/assets/index-CgBIZZ3Z.css">
+  <style>
+    .station-connection { max-width: 38rem; margin: 3rem auto; padding: 0 1.25rem; color: #0f172a; font: 1rem/1.5 system-ui, sans-serif; }
+    .station-connection h1 { font-size: 1.75rem; }
+    .station-connection button { border: 0; border-radius: .5rem; padding: .75rem 1.25rem; background: #ffc400; color: #0f172a; font: inherit; font-weight: 650; cursor: pointer; }
+  </style>
 </head>
 
 <body style="background-color: #FFFFFF; color-scheme: light;">
   <div id="root" style="background-color: #FFFFFF; min-height: 100vh;"></div>
+  <script type="module">
+    window.__PRINTAWAY_KIOSK_HOST__ = true;
+
+    const page = new URL(window.location.href);
+    const local = ['localhost', '127.0.0.1', '[::1]'].includes(page.hostname);
+    const routeShop = page.pathname.match(/^\/kiosk\/([a-z0-9_-]+)(?:\/|$)/i)?.[1];
+    const requestedShop = page.searchParams.get('shop') ?? routeShop;
+    const root = document.getElementById('root');
+
+    async function fetchJson(url, headers) {
+      const response = await fetch(url, {
+        headers, cache: 'no-store', credentials: 'omit',
+        redirect: 'error', signal: AbortSignal.timeout(8000)
+      });
+      if (!response.ok) throw new Error('Connection returned HTTP ' + response.status);
+      return response.json();
+    }
+
+    async function findStation(shop) {
+      const registry = new URL('https://zduoifzakiojfqbtxqqm.supabase.co/rest/v1/shops');
+      registry.searchParams.set('shop_id', 'eq.' + shop);
+      registry.searchParams.set('select', 'shop_id,live_tunnel_url');
+      const rows = await fetchJson(registry, {
+        apikey: 'sb_publishable_rhmUZZbKhXiJxrChcPTbsg_gFIH9FdO'
+      });
+      const registered = rows.find(row => row.shop_id === shop)?.live_tunnel_url;
+      if (!registered) throw new Error('No station address registered for this shop');
+
+      const station = new URL(registered);
+      if (station.protocol !== 'https:' || station.username || station.password ||
+          station.port || station.pathname !== '/' || station.search || station.hash ||
+          station.origin === page.origin ||
+          ['api.trycloudflare.com', 'pkg.trycloudflare.com'].includes(station.hostname)) {
+        throw new Error('Invalid station address');
+      }
+      const status = await fetchJson(station.origin + '/api/shop/status');
+      if (status.shopId !== shop) throw new Error('Station and shop do not match');
+      return station.origin;
+    }
+
+    async function startKiosk() {
+      if (!local && requestedShop != null) {
+        root.innerHTML = '<main class="station-connection"><h1>Connecting to the print station...</h1><p role="status"></p><button type="button" hidden>Retry connection</button></main>';
+        const heading = root.querySelector('h1');
+        const status = root.querySelector('p');
+        const retry = root.querySelector('button');
+        retry.addEventListener('click', startKiosk);
+        try {
+          const shop = requestedShop.trim().toLowerCase();
+          if (!/^[a-z0-9][a-z0-9_-]{1,62}$/.test(shop)) throw new Error('Invalid shop ID');
+          window.__PRINTAWAY_STATION_ORIGIN__ = await findStation(shop);
+          if ((!routeShop || routeShop.toLowerCase() !== shop) && !page.pathname.startsWith('/track/')) {
+            const kiosk = new URL(window.location.href);
+            kiosk.pathname = '/kiosk/' + encodeURIComponent(shop);
+            window.history.replaceState({}, '', kiosk);
+          }
+        } catch (error) {
+          console.warn('[PrintAway] Station connection:', error.message);
+          heading.textContent = 'Print station unavailable';
+          status.textContent = 'Check that the shop station is online, then try again.';
+          retry.hidden = false;
+          return;
+        }
+      } else if (local && (page.pathname === '/' || page.pathname === '/index.html')) {
+        window.history.replaceState({}, '', '/local-station' + page.search);
+      }
+      root.replaceChildren();
+      await import('/assets/index-BBz-7vk5.js?v=2.7.1');
+    }
+
+    startKiosk().catch(error => {
+      console.error('[PrintAway] Could not load the kiosk:', error);
+      root.textContent = 'Could not load the print kiosk. Refresh the page to retry.';
+    });
+  </script>
   <!-- Payment (Cashfree) + reCAPTCHA: no longer block the first paint.
        Print ATM ad landing (/printaway-atm, /atm, /printawayatm) loads them 4s after the page is ready;
        every other page loads them straight away (payment code already waits for window.Cashfree). -->

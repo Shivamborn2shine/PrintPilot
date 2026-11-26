@@ -1,4 +1,4 @@
-const CACHE_NAME = 'svindo-kiosk-shell-v8';
+const CACHE_NAME = 'svindo-kiosk-shell-v9';
 const STATIC_SHELL_ASSETS = [
   '/',
   '/index.html',
@@ -174,8 +174,7 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // Stale-While-Revalidate for navigation requests (HTML shell)
-  // Returning cached /index.html immediately eliminates any cold-start black screen delay
+  // Prefer the current HTML shell so changes to station lookup take effect on reload.
   if (event.request.mode === 'navigate') {
     event.respondWith(
       caches.match('/index.html').then((cachedHtml) => {
@@ -191,7 +190,7 @@ self.addEventListener('fetch', (event) => {
           })
           .catch(() => cachedHtml);
 
-        return cachedHtml || networkFetch;
+        return networkFetch;
       })
     );
     return;

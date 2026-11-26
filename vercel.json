@@ -9,6 +9,8 @@
     { "source": "/admin", "destination": "/admin.html" },
     { "source": "/superadmin", "destination": "/superadmin.html" },
     { "source": "/pricing", "destination": "/pricing.html" },
+    { "source": "/local-station", "destination": "/index.html" },
+    { "source": "/kiosk/:route*", "destination": "/index.html" },
     { "source": "/track/:token*", "destination": "/index.html" }
   ],
   "redirects": [

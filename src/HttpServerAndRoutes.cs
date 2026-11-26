@@ -1610,11 +1610,18 @@ namespace PrintAway.Web
                 var validation = PdfAndPrinterEngine.ValidatePdf(pdf);
                 if (!validation.IsValid)
                 {
+                    _repo.LogAudit(null, "station", "kiosk", "DOCUMENT_CONVERSION_FAILED", null, null, validation.ErrorCode);
                     WriteError(res, 400, "CONVERSION_FAILED", conversionError ?? validation.ErrorMessage);
                     return true;
                 }
+                bool converted = !filename.EndsWith(".pdf", StringComparison.OrdinalIgnoreCase);
+                if (converted)
+                {
+                    _repo.LogAudit(null, "station", "kiosk", "DOCUMENT_CONVERTED_TO_PDF", null, null,
+                        validation.PageCount.ToString(CultureInfo.InvariantCulture) + " page(s)");
+                }
                 res.Headers["X-Page-Count"] = validation.PageCount.ToString(CultureInfo.InvariantCulture);
-                res.Headers["X-Is-Converted"] = filename.EndsWith(".pdf", StringComparison.OrdinalIgnoreCase) ? "false" : "true";
+                res.Headers["X-Is-Converted"] = converted ? "true" : "false";
                 res.Headers["Access-Control-Expose-Headers"] = "X-Page-Count, X-Is-Converted";
                 WriteBytes(res, 200, "application/pdf", pdf);
                 return true;

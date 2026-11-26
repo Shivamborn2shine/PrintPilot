@@ -58,6 +58,9 @@ namespace PrintAway.Gui
         private Label _lblMetricRevenue;
         private CheckBox _chkAutoStart;
         private CheckBox _chkMinimizeToTray;
+        private TextBox _activityLog;
+        private string _activityStatus = "";
+        private DateTime _activityStatusAt;
         private NotifyIcon _trayIcon;
         private ContextMenuStrip _trayMenu;
         private System.Windows.Forms.Timer _metricsTimer;
@@ -132,7 +135,8 @@ namespace PrintAway.Gui
         private void InitializeGui()
         {
             this.Text = "PrintAway Station v" + AutoUpdater.CurrentVersion;
-            this.ClientSize = new Size(670, 680);
+            int availableHeight = Screen.FromPoint(Cursor.Position).WorkingArea.Height - 48;
+            this.ClientSize = new Size(670, Math.Min(790, availableHeight));
             this.StartPosition = FormStartPosition.CenterScreen;
             this.FormBorderStyle = FormBorderStyle.FixedSingle;
             this.MaximizeBox = false;
@@ -576,6 +580,29 @@ namespace PrintAway.Gui
             pnlBody.Controls.Add(_chkMinimizeToTray);
             pnlBody.Controls.Add(btnCheckUpdates);
 
+            var logLabel = new Label
+            {
+                Text = "Station activity",
+                Location = new Point(18, y + 38),
+                AutoSize = true,
+                Font = new Font("Segoe UI", 9f, FontStyle.Bold)
+            };
+            _activityLog = new TextBox
+            {
+                AccessibleName = "Station activity log",
+                Location = new Point(18, y + 60),
+                Size = new Size(620, 145),
+                Multiline = true,
+                ReadOnly = true,
+                ScrollBars = ScrollBars.Vertical,
+                BackColor = Color.FromArgb(15, 23, 42),
+                ForeColor = Color.FromArgb(226, 232, 240),
+                Font = new Font("Consolas", 9f),
+                Text = "Reading station activity..."
+            };
+            pnlBody.Controls.Add(logLabel);
+            pnlBody.Controls.Add(_activityLog);
+
             // 8. System Tray Icon Setup
             SetupSystemTray();
 
@@ -792,6 +819,8 @@ namespace PrintAway.Gui
                 var status = _repo.GetShopAndAvailabilityStatus();
                 bool isAccepting = (bool)status["acceptingOrders"];
                 UpdateIntakeButtonState(isAccepting);
+                if (Visible || string.IsNullOrEmpty(_activityStatus))
+                    RefreshActivityLog(Convert.ToString(status["statusReason"]));
 
                 string currentShop = GetCurrentShopId();
                 var dash = _repo.GetAdminDashboardSummary("all", "", "today", currentShop);
@@ -831,6 +860,72 @@ namespace PrintAway.Gui
                 }
             }
             catch { }
+        }
+
+        private void RefreshActivityLog(string intakeStatus)
+        {
+            string status = "Local station on port " + _port + " | " + intakeStatus;
+            if (_activityStatus != status)
+            {
+                _activityStatus = status;
+                _activityStatusAt = DateTime.UtcNow;
+            }
+            var entries = new List<KeyValuePair<DateTime, string>>
+            {
+                new KeyValuePair<DateTime, string>(_activityStatusAt, "[Station] " + status)
+            };
+            string tunnelLog = Path.Combine(_repoRoot, "data", "tunnel.log");
+            try
+            {
+                using (var stream = new FileStream(tunnelLog, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+                using (var reader = new StreamReader(stream))
+                {
+                    if (stream.Length > 32768)
+                    {
+                        stream.Seek(-32768, SeekOrigin.End);
+                        reader.ReadLine();
+                    }
+                    string line;
+                    while ((line = reader.ReadLine()) != null)
+                    {
+                        int separator = line.IndexOf(' ');
+                        DateTime time;
+                        if (separator < 0 || !DateTime.TryParse(line.Substring(0, separator), CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out time))
+                            continue;
+                        string message = line.Substring(separator + 1);
+                        if (message.StartsWith("[Manager] ") || message.StartsWith("[Registry] ") || message.StartsWith("[Supabase] "))
+                            entries.Add(new KeyValuePair<DateTime, string>(time, "[Tunnel] " + message));
+                    }
+                }
+            }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+
+            var audit = _repo.Db.Query(@"SELECT order_id, event_type, created_at_utc,
+                                           CASE WHEN event_type IN ('DOCUMENT_CONVERSION_FAILED', 'DOCUMENT_CONVERTED_TO_PDF')
+                                                THEN details ELSE '' END AS summary FROM audit_events
+                                        ORDER BY id DESC LIMIT 100;");
+            foreach (var row in audit)
+            {
+                DateTime time;
+                if (!DateTime.TryParse(Convert.ToString(row["created_at_utc"]), CultureInfo.InvariantCulture,
+                    DateTimeStyles.AdjustToUniversal | DateTimeStyles.AssumeUniversal, out time))
+                    continue;
+                string order = row["order_id"] == null ? "" : "Order #" + Convert.ToString(row["order_id"]) + " | ";
+                string activity = Convert.ToString(row["event_type"]).Replace('_', ' ').ToLowerInvariant();
+                string summary = Convert.ToString(row["summary"]);
+                entries.Add(new KeyValuePair<DateTime, string>(time, "[Activity] " + order + activity +
+                    (string.IsNullOrEmpty(summary) ? "" : " | " + summary)));
+            }
+            entries.Sort((first, second) => first.Key.CompareTo(second.Key));
+            var lines = new List<string>();
+            for (int i = Math.Max(0, entries.Count - 120); i < entries.Count; i++)
+                lines.Add("[" + entries[i].Key.ToLocalTime().ToString("HH:mm:ss", CultureInfo.InvariantCulture) + "] " + entries[i].Value);
+            string text = string.Join(Environment.NewLine, lines);
+            if (_activityLog.Text == text) return;
+            _activityLog.Text = text;
+            _activityLog.SelectionStart = _activityLog.TextLength;
+            _activityLog.ScrollToCaret();
         }
 
         protected override void OnHandleCreated(EventArgs e)

@@ -1,4 +1,7 @@
 /admin       /admin.html       200
 /superadmin  /superadmin.html  200
 /pricing     /pricing.html     200
+/local-station /index.html     200
+/kiosk       /index.html       200
+/kiosk/*     /index.html       200
 /track/*     /index.html       200
