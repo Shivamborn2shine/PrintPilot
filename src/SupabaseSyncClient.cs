@@ -408,7 +408,7 @@ namespace PrintAway.SaaS
         {
             try
             {
-                string postUrl = string.Format(CultureInfo.InvariantCulture, "{0}/rest/v1/daily_telemetry", _supabaseUrl);
+                string postUrl = string.Format(CultureInfo.InvariantCulture, "{0}/rest/v1/daily_telemetry?on_conflict=shop_id,date", _supabaseUrl);
                 var row = new Dictionary<string, object>
                 {
                     { "shop_id", ShopId },

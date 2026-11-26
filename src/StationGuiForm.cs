@@ -504,7 +504,7 @@ namespace PrintAway.Gui
             // 6. Quick Action Launchers
             var btnOpenAdmin = new Button
             {
-                Text = "⚙️ Open Counter Admin Dashboard (/admin)",
+                Text = "⚙️ Open Counter Cockpit & Spooler (/admin)",
                 BackColor = Color.FromArgb(37, 99, 235),
                 ForeColor = Color.White,
                 Font = new Font("Segoe UI", 9.5f, FontStyle.Bold),
@@ -516,14 +516,12 @@ namespace PrintAway.Gui
             btnOpenAdmin.FlatAppearance.BorderSize = 0;
             btnOpenAdmin.Click += (s, e) =>
             {
-                string shopId = GetCurrentShopId();
-                string adminUrl = PrintAway.Config.StationConfig.ActiveStorefrontUrl + "/admin?shop=" + Uri.EscapeDataString(shopId);
-                LaunchBrowser(adminUrl);
+                LaunchBrowser("http://127.0.0.1:" + _port + "/admin#/orders");
             };
 
             var btnOpenQr = new Button
             {
-                Text = "🌐 Open Customer Storefront (QR Link)",
+                Text = "🌐 Open Customer Print ATM Kiosk",
                 BackColor = Color.FromArgb(15, 23, 42),
                 ForeColor = Color.White,
                 Font = new Font("Segoe UI", 9.5f, FontStyle.Bold),
@@ -536,8 +534,8 @@ namespace PrintAway.Gui
             btnOpenQr.Click += (s, e) =>
             {
                 string shopId = GetCurrentShopId();
-                string qrUrl = PrintAway.Config.StationConfig.CustomerLink(shopId);
-                LaunchBrowser(qrUrl);
+                string slug = !string.IsNullOrWhiteSpace(shopId) ? Uri.EscapeDataString(shopId) : "local-station";
+                LaunchBrowser("http://127.0.0.1:" + _port + "/" + slug);
             };
 
             pnlBody.Controls.Add(btnOpenAdmin);
@@ -979,7 +977,7 @@ namespace PrintAway.Gui
 
                 var lblDesc = new Label
                 {
-                    Text = "Auto mode probes every 30s & cascades Cloudflare -> localhost.run -> Pinggy SSH automatically.\nFor heavy print load (100% uptime, fixed URL, zero 429 rate-limits), paste a free Cloudflare Named Token:",
+                    Text = "Auto mode uses a Cloudflare tunnel (signing up via the PrintAway relay if trycloudflare.com is blocked) and only drops to localhost.run while Cloudflare is down.\nFor heavy print load (100% uptime, fixed URL, zero 429 rate-limits), paste a free Cloudflare Named Token:",
                     Font = new Font("Segoe UI", 8.25f),
                     ForeColor = Color.FromArgb(100, 116, 139),
                     Location = new Point(20, 42),
@@ -988,10 +986,9 @@ namespace PrintAway.Gui
 
                 var lblMode = new Label { Text = "Tunnel Provider Mode:", Location = new Point(20, 85), AutoSize = true, Font = new Font("Segoe UI", 8.5f, FontStyle.Bold) };
                 var cmbMode = new ComboBox { Location = new Point(20, 105), Width = 495, DropDownStyle = ComboBoxStyle.DropDownList };
-                cmbMode.Items.Add("Automatic: Cloudflare Quick Tunnel with SSH fallback");
+                cmbMode.Items.Add("Automatic: Cloudflare Quick Tunnel with localhost.run fallback");
                 cmbMode.Items.Add("Cloudflare Named Tunnel (requires token and public hostname)");
                 cmbMode.Items.Add("Built-in Windows OpenSSH Only (localhost.run - Zero Config)");
-                cmbMode.Items.Add("Pinggy SSH Tunnel Only (a.pinggy.io:443 - Zero Config)");
                 cmbMode.Items.Add("Custom Static Domain / Reverse Proxy");
 
                 var lblToken = new Label { Text = "Cloudflare Named Tunnel Token (Free from Cloudflare Zero Trust -> Tunnels -> http://127.0.0.1:8080):", Location = new Point(20, 140), AutoSize = true, Font = new Font("Segoe UI", 8.5f, FontStyle.Bold) };
@@ -1026,8 +1023,7 @@ namespace PrintAway.Gui
                 txtCustom.Text = curCustom;
                 if (curMode == "cloudflare") cmbMode.SelectedIndex = 1;
                 else if (curMode == "openssh") cmbMode.SelectedIndex = 2;
-                else if (curMode == "pinggy") cmbMode.SelectedIndex = 3;
-                else if (curMode == "custom") cmbMode.SelectedIndex = 4;
+                else if (curMode == "custom") cmbMode.SelectedIndex = 3;
                 else cmbMode.SelectedIndex = 0;
 
                 var btnTest = new Button
@@ -1075,8 +1071,7 @@ namespace PrintAway.Gui
                     string selectedMode = "auto";
                     if (cmbMode.SelectedIndex == 1) selectedMode = "cloudflare";
                     else if (cmbMode.SelectedIndex == 2) selectedMode = "openssh";
-                    else if (cmbMode.SelectedIndex == 3) selectedMode = "pinggy";
-                    else if (cmbMode.SelectedIndex == 4) selectedMode = "custom";
+                    else if (cmbMode.SelectedIndex == 3) selectedMode = "custom";
 
                     if ((selectedMode == "cloudflare" && string.IsNullOrWhiteSpace(txtToken.Text)) ||
                         ((selectedMode == "cloudflare" || selectedMode == "custom") && !TunnelManager.IsValidPublicTunnelUrl(txtCustom.Text)))
