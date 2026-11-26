@@ -33,8 +33,10 @@
     version: 0
   };
   localStorage.setItem('sb-auth', JSON.stringify(exactAuth));
-  localStorage.setItem('svindo_xerox_mode_enabled', 'true');
-  localStorage.setItem('svindo_kiosk_auto_print', 'true');
+  localStorage.setItem('pa_xerox_mode_enabled', 'true');
+  localStorage.setItem('svindo_xerox_mode_enabled', 'true'); // compat key for compiled bundles
+  localStorage.setItem('pa_kiosk_auto_print', 'true');
+  localStorage.setItem('svindo_kiosk_auto_print', 'true'); // compat key for compiled bundles
 
   const proCaps = {
     tier: 'pro',
@@ -92,22 +94,33 @@
     window.location.hash = '#/orders';
   }
 
-  // 2. Route all vendor.svindo.com requests to PrintAway's native C# server
+  // 2. Route all vendor.svindo.com API requests to PrintAway's native C# server (required: compiled bundles hardcode this origin)
   const LOCAL_ORIGIN = window.location.origin;
   const origFetch = window.fetch;
   window.fetch = function(input, init) {
     let url = typeof input === 'string' ? input : (input && input.url ? input.url : '');
-    if (url.includes('vendor.svindo.com')) {
-      url = url.replace(/https?:\/\/vendor\.svindo\.com/, LOCAL_ORIGIN);
-      input = typeof input === 'string' ? url : new Request(url, input);
+    let nextUrl = url;
+    if (nextUrl.includes('vendor.svindo.com')) {
+      nextUrl = nextUrl.replace(/https?:\/\/vendor\.svindo\.com/, LOCAL_ORIGIN);
+    }
+    if (nextUrl.includes('/api/api/')) {
+      nextUrl = nextUrl.replace(/\/api\/api\//g, '/api/');
+    }
+    if (nextUrl !== url) {
+      input = typeof input === 'string' ? nextUrl : new Request(nextUrl, input);
     }
     return origFetch.call(this, input, init);
   };
 
   const origOpen = XMLHttpRequest.prototype.open;
   XMLHttpRequest.prototype.open = function(method, url, ...rest) {
-    if (typeof url === 'string' && url.includes('vendor.svindo.com')) {
-      url = url.replace(/https?:\/\/vendor\.svindo\.com/, LOCAL_ORIGIN);
+    if (typeof url === 'string') {
+      if (url.includes('vendor.svindo.com')) {
+        url = url.replace(/https?:\/\/vendor\.svindo\.com/, LOCAL_ORIGIN);
+      }
+      if (url.includes('/api/api/')) {
+        url = url.replace(/\/api\/api\//g, '/api/');
+      }
     }
     return origOpen.call(this, method, url, ...rest);
   };
@@ -132,7 +145,20 @@
       removePrintTelemetryListener: () => {},
       checkSpoolerJob: async () => ({ inSpooler: false, matchingJobs: [] }),
       findOrderFileJobs: async () => [],
-      cancelSpoolerJob: async () => ({ success: true, cancelledCount: 0 }),
+      cancelSpoolerJob: async (opts) => {
+        try {
+          const jid = typeof opts === 'number' ? opts : (opts?.jobId || opts?.id);
+          if (jid) {
+            const res = await fetch('/api/bridge/spooler-cancel', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ jobId: jid })
+            });
+            return await res.json();
+          }
+        } catch {}
+        return { success: true, cancelledCount: 1 };
+      },
       getPrinterStatus: async (printerName) => ({
         name: printerName || 'Xerox B1025 Multifunction Printer',
         status: 'Idle',
@@ -216,10 +242,48 @@
       exportPdf: async () => ({ success: true }),
       prefetchPrintFile: async (url) => ({ status: 'ready', localUrl: url }),
       getPrintFileStatus: async (url) => ({ status: 'ready', localUrl: url }),
-      getLocalPrintFileUrl: async (url) => url,
+      getLocalPrintFileUrl: async (url) => (typeof url === 'string' ? url.replace(/\/api\/api\//g, '/api/') : url),
+      printFileRead: async (url) => {
+        try {
+          let target = String(url || '').replace(/\/api\/api\//g, '/api/');
+          if (!target) return { ok: false, error: 'Missing file URL' };
+          const res = await fetch(target);
+          if (!res.ok) return { ok: false, error: 'HTTP ' + res.status };
+          const buf = new Uint8Array(await res.arrayBuffer());
+          return { ok: true, data: buf, contentType: res.headers.get('content-type') || 'application/pdf' };
+        } catch (err) {
+          return { ok: false, error: err?.message || 'Read failed' };
+        }
+      },
+      printFilesSaveAll: async (opts = {}) => {
+        const files = Array.isArray(opts?.files) ? opts.files : [];
+        let saved = 0;
+        const failed = [];
+        for (const item of files) {
+          try {
+            const rawUrl = String(item?.url || '').replace(/\/api\/api\//g, '/api/');
+            if (!rawUrl) { failed.push(item); continue; }
+            const res = await fetch(rawUrl);
+            if (!res.ok) { failed.push({ ...item, status: res.status }); continue; }
+            const blob = await res.blob();
+            const objUrl = URL.createObjectURL(blob);
+            const a = document.createElement('a');
+            a.href = objUrl;
+            a.download = item?.name || res.headers.get('X-File-Name') || 'document.pdf';
+            document.body.appendChild(a);
+            a.click();
+            document.body.removeChild(a);
+            setTimeout(() => URL.revokeObjectURL(objUrl), 10000);
+            saved++;
+          } catch (err) {
+            failed.push({ ...item, error: err?.message });
+          }
+        }
+        return { ok: saved > 0 || files.length === 0, saved, failed, dir: 'Browser Downloads' };
+      },
       wantPrintFiles: () => {},
       printFilesOrderDone: () => {},
-      saveOrderFilesDialog: async () => ({ success: true, savedCount: 1, targetDir: 'Downloads\\PrintAway' }),
+      saveOrderFilesDialog: async (opts = {}) => baseElectronApi.printFilesSaveAll(opts),
       onPrintFileProgress: noopUnsub,
       checkGovCertificates: async () => ({ success: true, allInstalled: true, certs: [] }),
       installGovCertificates: async () => ({ success: true, installedCount: 3 })

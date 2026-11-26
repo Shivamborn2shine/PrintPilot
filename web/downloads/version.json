@@ -1,7 +1,7 @@
 {
-  "version": "2.6.3",
-  "releaseDate": "2026-11-18",
-  "releaseNotes": "Cloudflare tunnel works on networks that block trycloudflare.com: when the direct sign-up is blocked the station signs up for its quick tunnel through a PrintAway relay on Vercel, then runs over Cloudflare's normal edge. The watchdog reads cloudflared's own health status instead of opening the public link from the shop PC, so a busy or locally-blocked tunnel is no longer replaced (which changed the customer link). localhost.run is only a backup; the station returns to Cloudflare within 15 minutes. Pinggy tunnel removed. Includes 2.6.2: FormData uploads, parallel tunnel discovery and the Supabase Cloud Relay.",
+  "version": "2.7.0",
+  "releaseDate": "2026-11-26",
+  "releaseNotes": "Integrated Kiosk + Desktop Order Cockpit with full white-label rebranding. Added live Windows print spooler queue & cancel API. Spooler status widget in vendor dashboard. Smart cache headers for static assets. WOFF2/OTF/PDF MIME types. Auto-print for verified online orders; counter cash orders gated for staff confirmation. Removed third-party Cloudflare analytics beacon. Rebranded all internal identifiers from Svindo to PrintAway. Product catalog images served locally. Includes all 2.6.x tunnel improvements.",
   "downloadUrl": "https://raw.githubusercontent.com/Shivamborn2shine/PrintPilot/main/bin/PrintAway.exe",
   "fallbackUrl": "https://printaway-ten.vercel.app/downloads/PrintAway.exe"
 }

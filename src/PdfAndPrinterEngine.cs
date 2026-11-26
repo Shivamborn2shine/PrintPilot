@@ -133,7 +133,7 @@ namespace PrintAway.Engine
         {
             if (string.IsNullOrEmpty(filename)) return false;
             string ext = Path.GetExtension(filename).ToLowerInvariant();
-            return ext == ".docx" || ext == ".doc" || ext == ".rtf" || ext == ".odt" || ext == ".html" || ext == ".htm" || ext == ".pptx" || ext == ".xlsx";
+            return ext == ".docx" || ext == ".doc" || ext == ".rtf" || ext == ".odt" || ext == ".html" || ext == ".htm" || ext == ".pptx" || ext == ".ppt" || ext == ".xlsx" || ext == ".xls";
         }
 
         public static bool IsZipArchiveBytes(byte[] bytes)
@@ -293,7 +293,7 @@ namespace PrintAway.Engine
             }
 
             // Tier 1: High-fidelity local Office converters if installed on the shop PC (LibreOffice headless or MS Word COM)
-            if (ext == ".docx" || ext == ".doc" || ext == ".odt" || ext == ".rtf" || ext == ".pptx" || ext == ".xlsx")
+            if (ext == ".docx" || ext == ".doc" || ext == ".odt" || ext == ".rtf" || ext == ".pptx" || ext == ".ppt" || ext == ".xlsx" || ext == ".xls")
             {
                 byte[] loPdf = TryConvertViaLibreOffice(ext, docBytes);
                 if (loPdf != null && loPdf.Length > 0) return loPdf;
@@ -302,6 +302,11 @@ namespace PrintAway.Engine
                 {
                     byte[] wordPdf = TryConvertViaWordCom(ext, docBytes);
                     if (wordPdf != null && wordPdf.Length > 0) return wordPdf;
+                }
+                if (ext == ".xlsx" || ext == ".xls")
+                {
+                    byte[] excelPdf = TryConvertViaExcelCom(ext, docBytes);
+                    if (excelPdf != null && excelPdf.Length > 0) return excelPdf;
                 }
             }
 
@@ -354,9 +359,11 @@ namespace PrintAway.Engine
                     failureReason = "Legacy binary .doc files require Microsoft Word or LibreOffice on the shop PC, or please re-save the file as .docx / .pdf before uploading.";
                     return null;
                 }
-                else if (ext == ".pptx" || ext == ".xlsx")
+                else if (ext == ".pptx" || ext == ".ppt" || ext == ".xlsx" || ext == ".xls")
                 {
-                    failureReason = "Presentations/spreadsheets (" + ext + ") require LibreOffice on the shop PC, or please export as .pdf / .docx before uploading.";
+                    failureReason = ext == ".pptx" || ext == ".ppt"
+                        ? "Converting presentations requires LibreOffice on the shop PC. You can also export the presentation to PDF."
+                        : "Converting spreadsheets requires Microsoft Excel or LibreOffice on the shop PC. You can also export the spreadsheet to PDF.";
                     return null;
                 }
             }
@@ -367,6 +374,54 @@ namespace PrintAway.Engine
 
             failureReason = "Could not convert document format (" + ext + ") into a printable PDF. Please save as PDF or DOCX and try again.";
             return null;
+        }
+
+        private static byte[] TryConvertViaExcelCom(string ext, byte[] bytes)
+        {
+            Type excelType;
+            try { excelType = Type.GetTypeFromProgID("Excel.Application"); }
+            catch { return null; }
+            if (excelType == null) return null;
+
+            byte[] result = null;
+            var thread = new Thread(() =>
+            {
+                object app = null;
+                object books = null;
+                object book = null;
+                string directory = Path.Combine(Path.GetTempPath(), "printaway_excel_" + Guid.NewGuid().ToString("N"));
+                try
+                {
+                    Directory.CreateDirectory(directory);
+                    string input = Path.Combine(directory, "input" + ext);
+                    string output = Path.Combine(directory, "output.pdf");
+                    File.WriteAllBytes(input, bytes);
+                    app = Activator.CreateInstance(excelType);
+                    excelType.InvokeMember("Visible", BindingFlags.SetProperty, null, app, new object[] { false });
+                    excelType.InvokeMember("DisplayAlerts", BindingFlags.SetProperty, null, app, new object[] { false });
+                    excelType.InvokeMember("AutomationSecurity", BindingFlags.SetProperty, null, app, new object[] { 3 });
+                    excelType.InvokeMember("AskToUpdateLinks", BindingFlags.SetProperty, null, app, new object[] { false });
+                    books = excelType.InvokeMember("Workbooks", BindingFlags.GetProperty, null, app, null);
+                    book = books.GetType().InvokeMember("Open", BindingFlags.InvokeMethod, null, books, new object[] { input, 0, true });
+                    book.GetType().InvokeMember("ExportAsFixedFormat", BindingFlags.InvokeMethod, null, book, new object[] { 0, output });
+                    if (File.Exists(output)) result = File.ReadAllBytes(output);
+                }
+                catch (Exception ex) { Trace.WriteLine("[PdfAndPrinterEngine] Excel conversion failed: " + ex.Message); }
+                finally
+                {
+                    try { if (book != null) book.GetType().InvokeMember("Close", BindingFlags.InvokeMethod, null, book, new object[] { false }); } catch { }
+                    try { if (app != null) excelType.InvokeMember("Quit", BindingFlags.InvokeMethod, null, app, null); } catch { }
+                    try { if (book != null) System.Runtime.InteropServices.Marshal.FinalReleaseComObject(book); } catch { }
+                    try { if (books != null) System.Runtime.InteropServices.Marshal.FinalReleaseComObject(books); } catch { }
+                    try { if (app != null) System.Runtime.InteropServices.Marshal.FinalReleaseComObject(app); } catch { }
+                    try { Directory.Delete(directory, true); } catch { }
+                }
+            });
+            thread.SetApartmentState(ApartmentState.STA);
+            thread.IsBackground = true;
+            thread.Start();
+            thread.Join(TimeSpan.FromSeconds(60));
+            return result;
         }
 
         private static byte[] TryConvertViaLibreOffice(string ext, byte[] docBytes)
@@ -442,6 +497,7 @@ namespace PrintAway.Engine
                     wordApp = Activator.CreateInstance(wordType);
                     wordType.InvokeMember("Visible", BindingFlags.SetProperty, null, wordApp, new object[] { false });
                     try { wordType.InvokeMember("DisplayAlerts", BindingFlags.SetProperty, null, wordApp, new object[] { 0 }); } catch { }
+                    wordType.InvokeMember("AutomationSecurity", BindingFlags.SetProperty, null, wordApp, new object[] { 3 });
 
                     docs = wordType.InvokeMember("Documents", BindingFlags.GetProperty, null, wordApp, null);
                     doc = docs.GetType().InvokeMember("Open", BindingFlags.InvokeMethod, null, docs, new object[] { inPath, false, true });
@@ -1475,6 +1531,68 @@ namespace PrintAway.Engine
             {
                 return null;
             }
+        }
+
+        public static List<Dictionary<string, object>> GetActiveSpoolerJobs(string queueNameFilter = null)
+        {
+            var jobs = new List<Dictionary<string, object>>();
+            try
+            {
+                using (var searcher = new ManagementObjectSearcher("SELECT JobId, Name, Document, JobStatus, Status, TotalPages, PagesPrinted, TimeSubmitted FROM Win32_PrintJob"))
+                using (var results = searcher.Get())
+                {
+                    foreach (ManagementObject mo in results)
+                    {
+                        string fullName = Convert.ToString(mo["Name"] ?? "");
+                        string qName = fullName.Contains(",") ? fullName.Substring(0, fullName.IndexOf(',')) : fullName;
+                        if (!string.IsNullOrEmpty(queueNameFilter) && !string.Equals(qName, queueNameFilter, StringComparison.OrdinalIgnoreCase))
+                            continue;
+
+                        int jobId = 0;
+                        if (mo["JobId"] != null) int.TryParse(mo["JobId"].ToString(), out jobId);
+                        string doc = Convert.ToString(mo["Document"] ?? "Print Job");
+                        string status = Convert.ToString(mo["JobStatus"] ?? mo["Status"] ?? "Printing");
+                        int totalPages = mo["TotalPages"] != null ? Convert.ToInt32(mo["TotalPages"], CultureInfo.InvariantCulture) : 1;
+                        int pagesPrinted = mo["PagesPrinted"] != null ? Convert.ToInt32(mo["PagesPrinted"], CultureInfo.InvariantCulture) : 0;
+                        string submitted = Convert.ToString(mo["TimeSubmitted"] ?? DateTime.UtcNow.ToString("o", CultureInfo.InvariantCulture));
+
+                        jobs.Add(new Dictionary<string, object>
+                        {
+                            { "id", jobId },
+                            { "JobId", jobId },
+                            { "documentName", doc },
+                            { "printerName", qName },
+                            { "jobStatus", string.IsNullOrEmpty(status) ? "Spooling" : status },
+                            { "totalPages", totalPages },
+                            { "pagesPrinted", pagesPrinted },
+                            { "submittedTime", submitted }
+                        });
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine("[Spooler] GetActiveSpoolerJobs notice: " + ex.Message);
+            }
+            return jobs;
+        }
+
+        public static bool CancelSpoolerJob(int jobId)
+        {
+            try
+            {
+                using (var searcher = new ManagementObjectSearcher("SELECT * FROM Win32_PrintJob WHERE JobId = " + jobId))
+                using (var results = searcher.Get())
+                {
+                    foreach (ManagementObject mo in results)
+                    {
+                        mo.Delete();
+                        return true;
+                    }
+                }
+            }
+            catch { }
+            return false;
         }
 
         public static PrintDispatchResult DispatchPrintJob(

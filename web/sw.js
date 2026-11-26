@@ -205,11 +205,11 @@ self.addEventListener('push', (event) => {
     try {
       data = event.data.json();
     } catch (e) {
-      data = { title: 'Svindo Print Alert', body: event.data.text() };
+      data = { title: 'PrintAway Print Alert', body: event.data.text() };
     }
   }
 
-  const title = data.title || 'Svindo Print Kiosk';
+  const title = data.title || 'PrintAway Print Kiosk';
   const options = {
     body: data.body || 'Your print order is being processed.',
     icon: data.icon || '/assets/icon-192.png',

@@ -96,12 +96,12 @@
   <meta property="og:site_name" content="PrintAway APM" />
   <meta property="og:title" content="PrintAway APM - Instant Print Kiosk" />
   <meta property="og:description" content="Autonomous Print Machine (APM) - instant Xerox and document printing with live tracking by PrintAway." />
-  <meta property="og:image" content="https://print.svindo.com/assets/icon-512.png?v=3" />
+  <meta property="og:image" content="/assets/logo.png" />
   <meta property="og:image:width" content="512" />
   <meta property="og:image:height" content="512" />
   <meta name="twitter:card" content="summary" />
   <meta name="twitter:title" content="PrintAway APM - Instant Print Kiosk" />
-  <meta name="twitter:image" content="https://print.svindo.com/assets/icon-512.png?v=3" />
+  <meta name="twitter:image" content="/assets/logo.png" />
 
   <!-- Web App Manifest & PWA Configuration -->
   <link rel="manifest" href="/manifest.json?v=4" />
@@ -118,9 +118,9 @@
 </head>
 
 <body style="background-color: #FFFFFF; color-scheme: light;">
-  <div id="root" style="background-color: #FFFFFF; min-height: 100vh;"></div>
+  <div id="root" style="background-color: #FFFFFF; min-height: 100vh;"></div>
   <!-- Payment (Cashfree) + reCAPTCHA: no longer block the first paint.
-       Print ATM ad landing (/svindo-atm, /atm, /svindoatm) loads them 4s after the page is ready;
+       Print ATM ad landing (/printaway-atm, /atm, /printawayatm) loads them 4s after the page is ready;
        every other page loads them straight away (payment code already waits for window.Cashfree). -->
   <script>
     (function () {
@@ -129,8 +129,8 @@
         "https://www.google.com/recaptcha/enterprise.js?render=6LcOBSwsAAAAAGEwDGMTCi-mJRsS5M3V1Ji5s3ZM"
       ];
       function loadAll() {
-        if (window.__svThirdPartyLoaded) return;
-        window.__svThirdPartyLoaded = true;
+        if (window.__paThirdPartyLoaded) return;
+        window.__paThirdPartyLoaded = true;
         urls.forEach(function (u) {
           var s = document.createElement("script");
           s.src = u;
@@ -138,15 +138,16 @@
           document.body.appendChild(s);
         });
       }
-      window.__svLoadThirdParty = loadAll;
-      var landing = /^\/(svindo-atm|atm|svindoatm)\/?$/i.test(location.pathname);
+      window.__paLoadThirdParty = loadAll;
+      window.__svLoadThirdParty = loadAll; /* compat: compiled bundles may reference this */
+      var landing = /^\/(printaway-atm|atm|printawayatm)\/?$/i.test(location.pathname);
       if (!landing) { loadAll(); return; }
       var later = function () { setTimeout(loadAll, 4000); };
       if (document.readyState === "complete") later();
       else window.addEventListener("load", later, { once: true });
     })();
   </script>
-<script type="module" src="https://static.cloudflareinsights.com/beacon.min.js/vce701823e78c4301a35b7e07294d87301792088814092" integrity="sha512-UKNk8GbxkABxKcXYuLkO16EleLGUkcvJWtpSNmExE0Too3ZaFAxTscNWEc1OdAv5/BikHawapSCaiD2XCmp+Bw==" data-cf-beacon='{"version":"2024.11.0","token":"36a7a46046934a5b983231c477a832db","r":1,"spa":2}' crossorigin="anonymous"></script>
+<!-- Cloudflare beacon removed (was Svindo's analytics token) -->
 </body>
 
 </html>
