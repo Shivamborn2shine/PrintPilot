@@ -134,7 +134,7 @@ namespace PrintAway.Web
             res.Headers["Referrer-Policy"] = "no-referrer";
             res.KeepAlive = true;
             res.Headers["Access-Control-Allow-Origin"] = "*";
-            res.Headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS, PUT, DELETE";
+            res.Headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS, PUT, PATCH, DELETE";
             string reqCorsHeaders = req.Headers["Access-Control-Request-Headers"];
             res.Headers["Access-Control-Allow-Headers"] = !string.IsNullOrWhiteSpace(reqCorsHeaders)
                 ? reqCorsHeaders
@@ -222,6 +222,60 @@ namespace PrintAway.Web
                 if (method == "GET" && !path.StartsWith("/api/") && !path.StartsWith("/files/") && !path.StartsWith("/vendor/") && !path.StartsWith("/customer/") && (path.StartsWith("/assets/") || path.StartsWith("/models/") || path.StartsWith("/onnx/") || path.StartsWith("/mediapipe/") || path.StartsWith("/sounds/") || path.StartsWith("/icons/") || path.StartsWith("/downloads/") || path.StartsWith("/qpdf/") || path.StartsWith("/wasm/") || path.StartsWith("/pdfjs/") || path == "/manifest.json" || path == "/sw.js" || path == "/firebase-messaging-sw.js" || path == "/qpdf.wasm" || path == "/pdf.worker.min.mjs" || path.StartsWith("/favicon") || path.EndsWith(".webp") || path.EndsWith(".png") || path.EndsWith(".jpg") || path.EndsWith(".jpeg") || path.EndsWith(".svg") || path.EndsWith(".ico") || path.EndsWith(".mp3") || path.EndsWith(".wav") || path.EndsWith(".onnx") || path.EndsWith(".tflite") || path.EndsWith(".task") || path.EndsWith(".wasm") || path.EndsWith(".mjs")))
                 {
                     ServeStaticAsset(res, path);
+                    return;
+                }
+
+                // Public Custom Shop Profile Image (serves uploaded shop logo, or official PrintAway mascot if unset)
+                if ((method == "GET" || method == "HEAD") && (path == "/api/shop/profile-image" || path == "/shop/profile-image"))
+                {
+                    string imgMime, imgVer;
+                    byte[] imgBytes = _repo.GetShopProfileImageBytes(out imgMime, out imgVer);
+                    if (imgBytes == null || imgBytes.Length == 0)
+                    {
+                        string fallbackLogo = Path.Combine(_webRoot, "assets", "logo.png");
+                        if (!File.Exists(fallbackLogo))
+                        {
+                            WriteError(res, 404, "IMAGE_NOT_FOUND", "Shop profile image not found.");
+                            return;
+                        }
+                        imgBytes = File.ReadAllBytes(fallbackLogo);
+                        imgMime = "image/png";
+                        imgVer = "default";
+                    }
+                    res.Headers["Cache-Control"] = "public, max-age=300";
+                    res.Headers["ETag"] = "\"shop-profile-" + (imgVer ?? "1") + "\"";
+                    if (method == "HEAD")
+                    {
+                        res.StatusCode = 200;
+                        res.ContentType = imgMime;
+                        res.ContentLength64 = imgBytes.Length;
+                        res.OutputStream.Close();
+                        return;
+                    }
+                    WriteBytes(res, 200, imgMime, imgBytes);
+                    return;
+                }
+
+                if ((method == "POST" || method == "PATCH" || method == "PUT" || method == "DELETE") && path == "/api/admin/shop/profile-image")
+                {
+                    if (method == "DELETE")
+                    {
+                        _repo.ClearShopProfileImage();
+                    }
+                    else
+                    {
+                        string imgErr;
+                        if (!HandleShopProfileImageUploadRequest(req, res, out imgErr))
+                        {
+                            WriteError(res, 400, "INVALID_PROFILE_IMAGE", imgErr ?? "Could not save profile image.");
+                            return;
+                        }
+                    }
+                    WriteJson(res, 200, new Dictionary<string, object>
+                    {
+                        { "ok", true },
+                        { "profile_image", BuildShopProfileImageUrl(req, false) }
+                    });
                     return;
                 }
 
@@ -1595,21 +1649,24 @@ namespace PrintAway.Web
             // The kiosk asks for a PDF preview before it submits the print order.
             if (method == "POST" && path == "/api/customer/kiosk-convert-doc")
             {
-                if (req.ContentLength64 < 0 || req.ContentLength64 > 50L * 1024 * 1024)
+                const long MaxConvertBytes = 50L * 1024 * 1024;
+                if (req.ContentLength64 > MaxConvertBytes)
                 {
-                    WriteError(res, 413, "FILE_TOO_LARGE", "The document must be smaller than 50 MB.");
+                    WriteKioskError(res, 413, "FILE_TOO_LARGE", "The document must be smaller than 50 MB.");
                     return true;
                 }
                 byte[] body;
-                using (var stream = new MemoryStream())
+                bool exceededLimit;
+                body = ReadBoundedRequestBytes(req.InputStream, MaxConvertBytes, out exceededLimit);
+                if (exceededLimit)
                 {
-                    req.InputStream.CopyTo(stream);
-                    body = stream.ToArray();
+                    WriteKioskError(res, 413, "FILE_TOO_LARGE", "The document must be smaller than 50 MB.");
+                    return true;
                 }
                 var form = ParseMultipartForm(body, req.ContentType);
                 if (form.FileCount != 1 || form.FileBytes == null || form.FileBytes.Length == 0)
                 {
-                    WriteError(res, 400, "FILE_REQUIRED", "Please select one document to convert.");
+                    WriteKioskError(res, 400, "FILE_REQUIRED", "Please select one document to convert.");
                     return true;
                 }
                 string filename = form.FileName ?? "document";
@@ -1628,14 +1685,14 @@ namespace PrintAway.Web
                 if ((pdf == null || pdf.Length == 0) && !string.IsNullOrEmpty(conversionError))
                 {
                     _repo.LogAudit(null, "station", "kiosk", "DOCUMENT_CONVERSION_FAILED", null, null, conversionError);
-                    WriteError(res, 400, "CONVERSION_FAILED", conversionError);
+                    WriteKioskError(res, 400, "CONVERSION_FAILED", conversionError);
                     return true;
                 }
                 var validation = PdfAndPrinterEngine.ValidatePdf(pdf);
                 if (!validation.IsValid)
                 {
                     _repo.LogAudit(null, "station", "kiosk", "DOCUMENT_CONVERSION_FAILED", null, null, validation.ErrorCode);
-                    WriteError(res, 400, "CONVERSION_FAILED", conversionError ?? validation.ErrorMessage);
+                    WriteKioskError(res, 400, "CONVERSION_FAILED", conversionError ?? validation.ErrorMessage);
                     return true;
                 }
                 bool converted = !alreadyPdf && !filename.EndsWith(".pdf", StringComparison.OrdinalIgnoreCase);
@@ -1648,6 +1705,43 @@ namespace PrintAway.Web
                 res.Headers["X-Is-Converted"] = converted ? "true" : "false";
                 res.Headers["Access-Control-Expose-Headers"] = "X-Page-Count, X-Is-Converted";
                 WriteBytes(res, 200, "application/pdf", pdf);
+                return true;
+            }
+
+            if (method == "POST" && path == "/api/customer/kiosk-unlock-pdf")
+            {
+                const long MaxUnlockBytes = 50L * 1024 * 1024;
+                if (req.ContentLength64 > MaxUnlockBytes)
+                {
+                    WriteKioskError(res, 413, "FILE_TOO_LARGE", "The PDF must be smaller than 50 MB.");
+                    return true;
+                }
+                bool exceededLimit;
+                byte[] body = ReadBoundedRequestBytes(req.InputStream, MaxUnlockBytes, out exceededLimit);
+                if (exceededLimit)
+                {
+                    WriteKioskError(res, 413, "FILE_TOO_LARGE", "The PDF must be smaller than 50 MB.");
+                    return true;
+                }
+                var form = ParseMultipartForm(body, req.ContentType);
+                if (form.FileBytes == null || form.FileBytes.Length == 0)
+                {
+                    WriteKioskError(res, 400, "FILE_REQUIRED", "Please attach a PDF file.");
+                    return true;
+                }
+                var validation = PdfAndPrinterEngine.ValidatePdf(form.FileBytes);
+                if (validation.IsValid)
+                {
+                    res.Headers["X-Page-Count"] = validation.PageCount.ToString(CultureInfo.InvariantCulture);
+                    res.Headers["Access-Control-Expose-Headers"] = "X-Page-Count";
+                    WriteBytes(res, 200, "application/pdf", form.FileBytes);
+                    return true;
+                }
+                WriteJson(res, 200, new Dictionary<string, object>
+                {
+                    { "is_locked", true },
+                    { "message", "This PDF is password-protected or encrypted. Please export/print an unlocked copy and upload again." }
+                });
                 return true;
             }
 
@@ -1666,15 +1760,18 @@ namespace PrintAway.Web
                     : ExtractLocalFileSegmentFromUrl(req.QueryString["url"]);
 
                 long oid;
+                long ofid;
                 string requestedName;
-                if (!TryParseOrderFileSegment(fileTarget, out oid, out requestedName))
+                if (!TryParseOrderFileSegment(fileTarget, out oid, out ofid, out requestedName))
                 {
                     WriteError(res, 400, "INVALID_FILE_PATH", "Invalid order file reference.");
                     return true;
                 }
 
                 string dbFileName, fErr;
-                byte[] fileBytes = _repo.GetOrderPdfBytesForAdmin(oid, out dbFileName, out fErr);
+                byte[] fileBytes = ofid > 0
+                    ? _repo.GetOrderFilePdfBytesByOrderFileId(oid, ofid, out dbFileName, out fErr)
+                    : _repo.GetOrderPdfBytesForAdmin(oid, out dbFileName, out fErr);
                 if (fileBytes == null || fileBytes.Length == 0)
                 {
                     bool isPurged = !string.IsNullOrEmpty(fErr) && fErr.IndexOf("purged", StringComparison.OrdinalIgnoreCase) >= 0;
@@ -1755,7 +1852,7 @@ namespace PrintAway.Web
                             { "name", shopName },
                             { "storetag", requestedSlug },
                             { "handle", requestedSlug },
-                            { "profile_image", null },
+                            { "profile_image", BuildShopProfileImageUrl(req, true) },
                             { "banner_image", null },
                             { "mobile", "9876543210" },
                             { "upi_id", upiVpa },
@@ -1763,7 +1860,7 @@ namespace PrintAway.Web
                             { "is_online", true },
                             { "store_mode", "ecommerce" },
                             { "is_ecommerce_mode", true },
-                            { "pg_enabled", true },
+                            { "pg_enabled", false },
                             { "private_catalog", false },
                             { "kiosk_enabled", true },
                             { "is_queue_enabled", true },
@@ -1887,22 +1984,24 @@ namespace PrintAway.Web
                 return true;
             }
 
-            // 4. Customer Kiosk Order Creation (with ScanDrop pre-uploaded fileToken & client_request_id idempotency!)
+            // 4. Customer Kiosk Order Creation (Unlimited Multi-Document + ScanDrop pre-uploaded tokens + client_request_id idempotency)
             if (method == "POST" && (path == "/api/bridge/push-kiosk-order" || path == "/api/customer/kiosk-order" || path == "/api/customer/kiosk-store-order" || (path.StartsWith("/api/customer/kiosk/store/") && path.EndsWith("/order"))))
             {
                 string customerName = "Walk-in Kiosk Customer";
                 string customerPhone = "9876543210";
-                int totalPages = 4;
-                int copies = 1;
-                string colorMode = "bw";
-                string sides = "double";
-                string paperSize = "A4";
-                string paymentMode = "online";
-                string fileName = "Kiosk_Print_Document.pdf";
-                byte[] uploadedPdfBytes = null;
+                int defaultPages = 4;
+                int defaultCopies = 1;
+                string defaultColor = "bw";
+                string defaultSides = "double";
+                string defaultPaper = "A4";
+                string paymentMode = "counter_direct";
+                string fallbackFileName = "Kiosk_Print_Document.pdf";
                 string uploadedFileToken = null;
+                string uploadedFilesJson = null;
                 string clientRequestId = req.Headers["X-Idempotency-Key"];
-                string pageRange = "all";
+                string defaultPageRange = "all";
+                MultipartFormResult mp = null;
+                Dictionary<string, object> jsonBody = null;
 
                 string ct = req.ContentType ?? "";
                 if (ct.IndexOf("multipart/form-data", StringComparison.OrdinalIgnoreCase) >= 0)
@@ -1913,39 +2012,27 @@ namespace PrintAway.Web
                         req.InputStream.CopyTo(ms);
                         rawBytes = ms.ToArray();
                     }
-                    var mp = ParseMultipartForm(rawBytes, ct);
+                    mp = ParseMultipartForm(rawBytes, ct);
                     if (mp != null)
                     {
-                        if (mp.FileCount > 1)
-                        {
-                            WriteKioskError(res, 400, "MULTIPLE_FILES_UNSUPPORTED", "Please submit one document per order.");
-                            return true;
-                        }
-                        if (mp.FileBytes != null && mp.FileBytes.Length > 0)
-                        {
-                            uploadedPdfBytes = mp.FileBytes;
-                            if (!string.IsNullOrWhiteSpace(mp.FileName)) fileName = mp.FileName;
-                        }
+                        if (!string.IsNullOrWhiteSpace(mp.FileName)) fallbackFileName = mp.FileName;
                         string val;
+                        if (mp.Fields.TryGetValue("uploaded_files", out val) && !string.IsNullOrWhiteSpace(val)) uploadedFilesJson = val.Trim();
                         if (mp.Fields.TryGetValue("uploaded_file_token", out val) && !string.IsNullOrWhiteSpace(val)) uploadedFileToken = val.Trim();
                         else if (mp.Fields.TryGetValue("file_token", out val) && !string.IsNullOrWhiteSpace(val)) uploadedFileToken = val.Trim();
-                        if (mp.Fields.TryGetValue("uploaded_file_name", out val) && !string.IsNullOrWhiteSpace(val)) fileName = val.Trim();
-                        else if (mp.Fields.TryGetValue("file_name", out val) && !string.IsNullOrWhiteSpace(val)) fileName = val.Trim();
+                        if (mp.Fields.TryGetValue("uploaded_file_name", out val) && !string.IsNullOrWhiteSpace(val)) fallbackFileName = val.Trim();
+                        else if (mp.Fields.TryGetValue("file_name", out val) && !string.IsNullOrWhiteSpace(val)) fallbackFileName = val.Trim();
                         if (mp.Fields.TryGetValue("client_request_id", out val) && !string.IsNullOrWhiteSpace(val)) clientRequestId = val.Trim();
 
                         if (mp.Fields.TryGetValue("customer_name", out val) && !string.IsNullOrWhiteSpace(val)) customerName = val;
                         if ((mp.Fields.TryGetValue("customer_phone", out val) || mp.Fields.TryGetValue("customer_mobile", out val)) && !string.IsNullOrWhiteSpace(val)) customerPhone = val;
-                        if (mp.Fields.TryGetValue("color_mode", out val) && !string.IsNullOrWhiteSpace(val)) colorMode = val;
-                        if (mp.Fields.TryGetValue("sides", out val) && !string.IsNullOrWhiteSpace(val)) sides = val;
-                        if (mp.Fields.TryGetValue("paper_size", out val) && !string.IsNullOrWhiteSpace(val)) paperSize = val;
+                        if (mp.Fields.TryGetValue("color_mode", out val) && !string.IsNullOrWhiteSpace(val)) defaultColor = val;
+                        if (mp.Fields.TryGetValue("sides", out val) && !string.IsNullOrWhiteSpace(val)) defaultSides = val;
+                        if (mp.Fields.TryGetValue("paper_size", out val) && !string.IsNullOrWhiteSpace(val)) defaultPaper = val;
                         if ((mp.Fields.TryGetValue("payment_mode", out val) || mp.Fields.TryGetValue("payment_method", out val)) && !string.IsNullOrWhiteSpace(val)) paymentMode = val;
                         int pVal;
-                        if (mp.Fields.TryGetValue("copies", out val) && int.TryParse(val, out pVal)) copies = Math.Max(1, pVal);
-                        if (mp.Fields.TryGetValue("files[0].number_of_copies", out val) && int.TryParse(val, out pVal)) copies = Math.Max(1, pVal);
-                        if (mp.Fields.TryGetValue("files[0].color_mode", out val)) colorMode = val;
-                        if (mp.Fields.TryGetValue("files[0].sided", out val)) sides = val;
-                        if (mp.Fields.TryGetValue("files[0].page_numbers", out val) && !string.IsNullOrWhiteSpace(val)) pageRange = val;
-                        if (mp.Fields.TryGetValue("total_pages", out val) && int.TryParse(val, out pVal)) totalPages = Math.Max(1, pVal);
+                        if (mp.Fields.TryGetValue("copies", out val) && int.TryParse(val, out pVal)) defaultCopies = Math.Max(1, pVal);
+                        if (mp.Fields.TryGetValue("total_pages", out val) && int.TryParse(val, out pVal)) defaultPages = Math.Max(1, pVal);
 
                         string printJobJson;
                         if (mp.Fields.TryGetValue("print_job", out printJobJson) && !string.IsNullOrWhiteSpace(printJobJson))
@@ -1955,13 +2042,13 @@ namespace PrintAway.Web
                                 var pj = _json.Deserialize<Dictionary<string, object>>(printJobJson);
                                 if (pj != null)
                                 {
-                                    colorMode = GetString(pj, "color_mode", colorMode);
-                                    sides = GetString(pj, "print_type", GetString(pj, "sided", sides));
+                                    defaultColor = GetString(pj, "color_mode", defaultColor);
+                                    defaultSides = GetString(pj, "print_type", GetString(pj, "sided", defaultSides));
                                     customerName = GetString(pj, "customer_name", customerName);
                                     customerPhone = GetString(pj, "customer_mobile", customerPhone);
-                                    paperSize = GetString(pj, "page_size", paperSize);
-                                    copies = Math.Max(1, GetInt(pj, "number_of_copies", copies));
-                                    totalPages = Math.Max(1, GetInt(pj, "total_pages", totalPages));
+                                    defaultPaper = GetString(pj, "page_size", defaultPaper);
+                                    defaultCopies = Math.Max(1, GetInt(pj, "number_of_copies", defaultCopies));
+                                    defaultPages = Math.Max(1, GetInt(pj, "total_pages", defaultPages));
                                     paymentMode = GetString(pj, "payment_method", paymentMode);
                                     if (string.IsNullOrWhiteSpace(clientRequestId))
                                         clientRequestId = GetString(pj, "client_request_id", clientRequestId);
@@ -1973,19 +2060,119 @@ namespace PrintAway.Web
                 }
                 else
                 {
-                    var body = ReadJsonBody(req);
-                    customerName = GetString(body, "customer_name", customerName);
-                    customerPhone = GetString(body, "customer_phone", GetString(body, "customer_mobile", customerPhone));
-                    totalPages = Math.Max(1, GetInt(body, "total_pages", 4));
-                    copies = Math.Max(1, GetInt(body, "copies", 1));
-                    colorMode = GetString(body, "color_mode", "bw");
-                    sides = GetString(body, "sides", "double");
-                    paperSize = GetString(body, "paper_size", "A4");
-                    paymentMode = GetString(body, "payment_mode", GetString(body, "payment_method", "online"));
-                    fileName = GetString(body, "file_name", GetString(body, "uploaded_file_name", fileName));
-                    uploadedFileToken = GetString(body, "uploaded_file_token", GetString(body, "file_token", uploadedFileToken));
+                    jsonBody = ReadJsonBody(req);
+                    customerName = GetString(jsonBody, "customer_name", customerName);
+                    customerPhone = GetString(jsonBody, "customer_phone", GetString(jsonBody, "customer_mobile", customerPhone));
+                    defaultPages = Math.Max(1, GetInt(jsonBody, "total_pages", 4));
+                    defaultCopies = Math.Max(1, GetInt(jsonBody, "copies", 1));
+                    defaultColor = GetString(jsonBody, "color_mode", "bw");
+                    defaultSides = GetString(jsonBody, "sides", "double");
+                    defaultPaper = GetString(jsonBody, "paper_size", "A4");
+                    paymentMode = GetString(jsonBody, "payment_mode", GetString(jsonBody, "payment_method", "online"));
+                    fallbackFileName = GetString(jsonBody, "file_name", GetString(jsonBody, "uploaded_file_name", fallbackFileName));
+                    uploadedFileToken = GetString(jsonBody, "uploaded_file_token", GetString(jsonBody, "file_token", uploadedFileToken));
                     if (string.IsNullOrWhiteSpace(clientRequestId))
-                        clientRequestId = GetString(body, "client_request_id", clientRequestId);
+                        clientRequestId = GetString(jsonBody, "client_request_id", clientRequestId);
+                }
+
+                // Collect unlimited 1..N submitted documents from chunked tokens or direct multipart parts
+                var submittedDocs = new List<KioskSubmittedDoc>();
+                if (!string.IsNullOrWhiteSpace(uploadedFilesJson))
+                {
+                    try
+                    {
+                        var arr = _json.Deserialize<object[]>(uploadedFilesJson);
+                        if (arr != null)
+                        {
+                            for (int i = 0; i < arr.Length; i++)
+                            {
+                                var item = arr[i] as Dictionary<string, object>;
+                                if (item == null) continue;
+                                int idx = GetInt(item, "index", i);
+                                string tok = GetString(item, "fileToken", GetString(item, "file_token", ""));
+                                string fnm = GetString(item, "fileName", GetString(item, "file_name", fallbackFileName));
+                                if (!string.IsNullOrWhiteSpace(tok))
+                                {
+                                    submittedDocs.Add(new KioskSubmittedDoc { Index = idx, FileToken = tok.Trim(), FileName = fnm });
+                                }
+                            }
+                        }
+                    }
+                    catch { }
+                }
+                else if (jsonBody != null && jsonBody.ContainsKey("uploaded_files") && jsonBody["uploaded_files"] is System.Collections.IList)
+                {
+                    var list = (System.Collections.IList)jsonBody["uploaded_files"];
+                    for (int i = 0; i < list.Count; i++)
+                    {
+                        var item = list[i] as Dictionary<string, object>;
+                        if (item == null) continue;
+                        int idx = GetInt(item, "index", i);
+                        string tok = GetString(item, "fileToken", GetString(item, "file_token", ""));
+                        string fnm = GetString(item, "fileName", GetString(item, "file_name", fallbackFileName));
+                        if (!string.IsNullOrWhiteSpace(tok))
+                        {
+                            submittedDocs.Add(new KioskSubmittedDoc
+                            {
+                                Index = idx,
+                                FileToken = tok.Trim(),
+                                FileName = fnm,
+                                Copies = Math.Max(1, GetInt(item, "copies", GetInt(item, "number_of_copies", defaultCopies))),
+                                ColorMode = GetString(item, "color_mode", defaultColor),
+                                Sides = GetString(item, "sided", GetString(item, "sides", defaultSides)),
+                                PaperSize = GetString(item, "page_size", GetString(item, "paper_size", defaultPaper)),
+                                PageRange = GetString(item, "page_numbers", defaultPageRange),
+                                Instructions = GetString(item, "instructions", "")
+                            });
+                        }
+                    }
+                }
+                else if (mp != null && mp.Files.Count > 0)
+                {
+                    for (int i = 0; i < mp.Files.Count; i++)
+                    {
+                        var part = mp.Files[i];
+                        if (part.Bytes == null || part.Bytes.Length == 0) continue;
+                        int idx = ExtractFileIndexFromFieldName(part.FieldName, i);
+                        submittedDocs.Add(new KioskSubmittedDoc
+                        {
+                            Index = idx,
+                            RawBytes = part.Bytes,
+                            FileName = !string.IsNullOrWhiteSpace(part.FileName) ? part.FileName : fallbackFileName
+                        });
+                    }
+                }
+                else if (!string.IsNullOrWhiteSpace(uploadedFileToken))
+                {
+                    submittedDocs.Add(new KioskSubmittedDoc
+                    {
+                        Index = 0,
+                        FileToken = uploadedFileToken.Trim(),
+                        FileName = fallbackFileName
+                    });
+                }
+
+                // Populate per-file settings from multipart fields (files[i].*) with order defaults as fallback
+                foreach (var doc in submittedDocs)
+                {
+                    string prefix = "files[" + doc.Index + "].";
+                    if (string.IsNullOrWhiteSpace(doc.ColorMode)) doc.ColorMode = defaultColor;
+                    if (string.IsNullOrWhiteSpace(doc.Sides)) doc.Sides = defaultSides;
+                    if (string.IsNullOrWhiteSpace(doc.PaperSize)) doc.PaperSize = defaultPaper;
+                    if (string.IsNullOrWhiteSpace(doc.PageRange)) doc.PageRange = defaultPageRange;
+                    if (doc.Copies <= 0) doc.Copies = defaultCopies;
+
+                    if (mp != null && mp.Fields != null)
+                    {
+                        string fv;
+                        int iv;
+                        if (mp.Fields.TryGetValue(prefix + "number_of_copies", out fv) && int.TryParse(fv, out iv)) doc.Copies = Math.Max(1, iv);
+                        if (mp.Fields.TryGetValue(prefix + "color_mode", out fv) && !string.IsNullOrWhiteSpace(fv)) doc.ColorMode = fv.Trim();
+                        if (mp.Fields.TryGetValue(prefix + "sided", out fv) && !string.IsNullOrWhiteSpace(fv)) doc.Sides = fv.Trim();
+                        if (mp.Fields.TryGetValue(prefix + "page_size", out fv) && !string.IsNullOrWhiteSpace(fv)) doc.PaperSize = fv.Trim();
+                        if (mp.Fields.TryGetValue(prefix + "page_numbers", out fv) && !string.IsNullOrWhiteSpace(fv)) doc.PageRange = fv.Trim();
+                        if (mp.Fields.TryGetValue(prefix + "instructions", out fv) && !string.IsNullOrWhiteSpace(fv)) doc.Instructions = fv.Trim();
+                    }
                 }
 
                 object reqLock = string.IsNullOrWhiteSpace(clientRequestId)
@@ -2010,52 +2197,153 @@ namespace PrintAway.Web
                         }
                     }
 
-                    bool isCounterCash = string.Equals(paymentMode, "counter", StringComparison.OrdinalIgnoreCase)
+                    bool isCounterCash = string.IsNullOrWhiteSpace(paymentMode)
+                        || string.Equals(paymentMode, "counter_direct", StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(paymentMode, "counter", StringComparison.OrdinalIgnoreCase)
                         || string.Equals(paymentMode, "cash", StringComparison.OrdinalIgnoreCase)
                         || string.Equals(paymentMode, "pay_at_counter", StringComparison.OrdinalIgnoreCase)
-                        || string.Equals(paymentMode, "cash_at_counter", StringComparison.OrdinalIgnoreCase);
+                        || string.Equals(paymentMode, "cash_at_counter", StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(paymentMode, "counter_cash", StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(paymentMode, "pay_later", StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(paymentMode, "offline", StringComparison.OrdinalIgnoreCase);
                     if (!isCounterCash)
                     {
                         WriteKioskError(res, 400, "PAYMENT_UNAVAILABLE", "Online payment is unavailable for kiosk orders. Please select payment at the counter.");
                         return true;
                     }
 
-                    string fileToken;
-                    int actualPages;
-                    if (!string.IsNullOrWhiteSpace(uploadedFileToken))
+                    if (submittedDocs.Count == 0)
                     {
-                        var existingFile = _repo.GetFileByToken(uploadedFileToken);
-                        if (existingFile == null)
-                        {
-                            WriteKioskError(res, 400, "FILE_NOT_FOUND", "Uploaded document session expired or not found. Please retry.");
-                            return true;
-                        }
-                        fileToken = uploadedFileToken;
-                        actualPages = existingFile.ContainsKey("page_count") && existingFile["page_count"] != null
-                            ? Convert.ToInt32(existingFile["page_count"], CultureInfo.InvariantCulture)
-                            : totalPages;
-                    }
-                    else
-                    {
-                        if (uploadedPdfBytes == null || uploadedPdfBytes.Length == 0)
-                        {
-                            WriteKioskError(res, 400, "FILE_REQUIRED", "Please attach a document to print.");
-                            return true;
-                        }
-                        string errCode, errMsg;
-                        var savedFile = _repo.SaveValidatedPdf(fileName, uploadedPdfBytes, out errCode, out errMsg);
-                        if (savedFile == null)
-                        {
-                            WriteKioskError(res, errCode == "SHOP_UNAVAILABLE" ? 503 : 400, errCode, errMsg);
-                            return true;
-                        }
-                        fileToken = Convert.ToString(savedFile["fileToken"]);
-                        actualPages = Convert.ToInt32(savedFile["pageCount"], CultureInfo.InvariantCulture);
+                        WriteKioskError(res, 400, "FILE_REQUIRED", "Please attach a document to print.");
+                        return true;
                     }
 
-                    string duplexMode = (sides == "double" || sides == "both" || sides == "TwoSidedLongEdge") ? "TwoSidedLongEdge" : "OneSided";
+                    var priceRule = _repo.GetActivePriceRule();
+                    double bwSimplexRate = priceRule != null ? Convert.ToDouble(priceRule["simplex_per_side_inr"], CultureInfo.InvariantCulture) : 2.0;
+                    double bwDuplexRate = priceRule != null ? Convert.ToDouble(priceRule["duplex_per_side_inr"], CultureInfo.InvariantCulture) : 1.5;
+                    double minOrderCharge = priceRule != null ? Convert.ToDouble(priceRule["min_order_charge_inr"], CultureInfo.InvariantCulture) : 2.0;
+                    double taxPercent = priceRule != null ? Convert.ToDouble(priceRule["tax_percent"], CultureInfo.InvariantCulture) : 0.0;
+                    double colSimplexRate = (priceRule != null && priceRule.ContainsKey("color_simplex_per_side_inr") && priceRule["color_simplex_per_side_inr"] != null)
+                        ? Convert.ToDouble(priceRule["color_simplex_per_side_inr"], CultureInfo.InvariantCulture) : 10.0;
+                    double colDuplexRate = (priceRule != null && priceRule.ContainsKey("color_duplex_per_side_inr") && priceRule["color_duplex_per_side_inr"] != null)
+                        ? Convert.ToDouble(priceRule["color_duplex_per_side_inr"], CultureInfo.InvariantCulture) : 8.0;
+
+                    var attachedRows = new List<Dictionary<string, object>>();
+                    double sumBaseInr = 0.0;
+                    double sumTaxInr = 0.0;
+                    double singleDocTotalInr = 0.0;
+                    int combinedPrintedSides = 0;
+                    int combinedPhysicalSheets = 0;
+                    int totalImpressions = 0;
+                    string firstFileToken = null;
+                    int firstCopies = 1;
+                    string firstDuplex = "OneSided";
+                    string firstRange = "all";
+                    string firstColor = "bw";
+                    string firstPaper = "A4";
+
+                    for (int di = 0; di < submittedDocs.Count; di++)
+                    {
+                        var doc = submittedDocs[di];
+                        long fId;
+                        string fToken;
+                        string storedName;
+                        int actualPages;
+
+                        if (!string.IsNullOrWhiteSpace(doc.FileToken))
+                        {
+                            var existingFile = _repo.GetFileByToken(doc.FileToken);
+                            if (existingFile == null)
+                            {
+                                WriteKioskError(res, 400, "FILE_NOT_FOUND", "Uploaded document session expired or not found. Please retry.");
+                                return true;
+                            }
+                            fId = Convert.ToInt64(existingFile["id"], CultureInfo.InvariantCulture);
+                            fToken = doc.FileToken;
+                            storedName = !string.IsNullOrWhiteSpace(doc.FileName)
+                                ? doc.FileName
+                                : Convert.ToString(existingFile["original_filename_redacted"] ?? fallbackFileName);
+                            actualPages = existingFile.ContainsKey("page_count") && existingFile["page_count"] != null
+                                ? Convert.ToInt32(existingFile["page_count"], CultureInfo.InvariantCulture)
+                                : defaultPages;
+                        }
+                        else
+                        {
+                            if (doc.RawBytes == null || doc.RawBytes.Length == 0)
+                            {
+                                WriteKioskError(res, 400, "FILE_REQUIRED", "One of the attached documents is empty.");
+                                return true;
+                            }
+                            string errCode, errMsg;
+                            var savedFile = _repo.SaveValidatedPdf(doc.FileName, doc.RawBytes, out errCode, out errMsg);
+                            if (savedFile == null)
+                            {
+                                WriteKioskError(res, errCode == "SHOP_UNAVAILABLE" ? 503 : 400, errCode, errMsg);
+                                return true;
+                            }
+                            fId = Convert.ToInt64(savedFile["fileId"], CultureInfo.InvariantCulture);
+                            fToken = Convert.ToString(savedFile["fileToken"]);
+                            storedName = Convert.ToString(savedFile["displayName"] ?? doc.FileName);
+                            actualPages = Convert.ToInt32(savedFile["pageCount"], CultureInfo.InvariantCulture);
+                        }
+
+                        string dColor = string.Equals(doc.ColorMode, "color", StringComparison.OrdinalIgnoreCase) || string.Equals(doc.ColorMode, "colour", StringComparison.OrdinalIgnoreCase) ? "color" : "bw";
+                        string dDuplex = (doc.Sides == "double" || doc.Sides == "both" || doc.Sides == "TwoSidedLongEdge") ? "TwoSidedLongEdge" : "OneSided";
+                        string calcErr;
+                        var qCalc = PdfAndPrinterEngine.CalculateQuote(
+                            actualPages, doc.PageRange, doc.Copies, dDuplex,
+                            bwSimplexRate, bwDuplexRate, minOrderCharge, taxPercent,
+                            out calcErr, dColor, colSimplexRate, colDuplexRate,
+                            doc.PaperSize, "auto", 1, true, 50);
+
+                        if (qCalc == null)
+                        {
+                            WriteKioskError(res, 400, "INVALID_PRINT_OPTIONS", calcErr ?? "Invalid print configuration.");
+                            return true;
+                        }
+
+                        if (di == 0)
+                        {
+                            firstFileToken = fToken;
+                            firstCopies = doc.Copies;
+                            firstDuplex = dDuplex;
+                            firstRange = doc.PageRange;
+                            firstColor = dColor;
+                            firstPaper = doc.PaperSize;
+                            singleDocTotalInr = qCalc.TotalAmountInr;
+                        }
+
+                        sumBaseInr += qCalc.BaseChargeInr;
+                        sumTaxInr += qCalc.TaxAmountInr;
+                        combinedPrintedSides += qCalc.TotalPrintedSides;
+                        combinedPhysicalSheets += qCalc.TotalPhysicalSheets;
+                        totalImpressions += Math.Max(1, qCalc.SelectedPageCount) * doc.Copies;
+
+                        attachedRows.Add(new Dictionary<string, object>
+                        {
+                            { "fileIndex", di },
+                            { "fileId", fId },
+                            { "fileToken", fToken },
+                            { "originalFilename", storedName },
+                            { "pageCount", actualPages },
+                            { "copies", doc.Copies },
+                            { "colorMode", dColor },
+                            { "duplexMode", dDuplex },
+                            { "paperSize", doc.PaperSize },
+                            { "pageRange", qCalc.NormalizedPageRange ?? doc.PageRange ?? "all" },
+                            { "printedSides", qCalc.TotalPrintedSides },
+                            { "physicalSheets", qCalc.TotalPhysicalSheets },
+                            { "subtotalInr", Math.Round(qCalc.BaseChargeInr + qCalc.TaxAmountInr, 2) },
+                            { "instructions", doc.Instructions ?? "" }
+                        });
+                    }
+
+                    double combinedTotalInr = submittedDocs.Count == 1
+                        ? singleDocTotalInr
+                        : Math.Round(Math.Max(minOrderCharge, sumBaseInr) + sumTaxInr, 2);
+
                     string qErr;
-                    var quote = _repo.CreateServerQuote(fileToken, copies, duplexMode, pageRange, out qErr, colorMode == "color" ? "color" : "bw", paperSize, "auto", 1, true);
+                    var quote = _repo.CreateServerQuote(firstFileToken, firstCopies, firstDuplex, firstRange, out qErr, firstColor, firstPaper, "auto", 1, true);
                     string oErr = null;
                     var createdOrder = quote != null
                         ? _repo.CreateOrderAndPaymentIntent(Convert.ToString(quote["quoteToken"]), customerName, customerPhone, true, out oErr, null, "cash", clientRequestId)
@@ -2067,7 +2355,9 @@ namespace PrintAway.Web
                     }
 
                     long orderId = Convert.ToInt64(createdOrder["orderId"], CultureInfo.InvariantCulture);
-                    var payload = BuildKioskOrderResponse(orderId, paymentMode, actualPages * copies);
+                    _repo.AttachOrderFilesAndUpdateTotals(orderId, attachedRows, combinedTotalInr, combinedPrintedSides, combinedPhysicalSheets);
+
+                    var payload = BuildKioskOrderResponse(orderId, paymentMode, totalImpressions);
                     WriteJson(res, 201, payload);
                     return true;
                 }
@@ -2124,11 +2414,29 @@ namespace PrintAway.Web
                 }
                 bool isPaid = ord.ContainsKey("is_paid") && Convert.ToBoolean(ord["is_paid"], CultureInfo.InvariantCulture);
                 string ordSt = ord != null && ord.ContainsKey("status") ? Convert.ToString(ord["status"]) : "accepted";
+                bool isCancelled = ordSt == "cancelled_by_vendor" || ordSt == "cancelled" || ordSt == "rejected";
+                bool isCompleted = ordSt == "completed" || ordSt == "delivered";
+
                 int totPages = 4;
+                int totFiles = 1;
+                string curFileName = "PrintAway_Document.pdf";
                 if (ord != null && ord.ContainsKey("telemetry") && ord["telemetry"] is Dictionary<string, object>)
                 {
-                    totPages = GetInt((Dictionary<string, object>)ord["telemetry"], "total_pages", 4);
+                    var t = (Dictionary<string, object>)ord["telemetry"];
+                    totPages = GetInt(t, "total_pages", 4);
+                    totFiles = Math.Max(1, GetInt(t, "total_files", 1));
+                    curFileName = GetString(t, "current_file_name", curFileName);
                 }
+
+                string trackedOrderStatus = isCancelled
+                    ? "cancelled_by_vendor"
+                    : (isCompleted ? "completed" : (isPaid ? "printing" : "pending_at_counter"));
+                string telemStage = isCancelled
+                    ? "cancelled"
+                    : (isCompleted ? "completed" : (isPaid ? "printing" : "queued"));
+                int printedPages = isCancelled ? 0 : (isCompleted ? totPages : (isPaid ? Math.Max(1, totPages / 2) : 0));
+                int percent = isCancelled ? 0 : (isCompleted ? 100 : (isPaid ? 50 : 0));
+
                 WriteJson(res, 200, new Dictionary<string, object>
                 {
                     { "status", "success" },
@@ -2137,24 +2445,56 @@ namespace PrintAway.Web
                     { "order_number", ord != null && ord.ContainsKey("order_id") ? ord["order_id"] : ("PA-" + oid) },
                     { "token_number", "#" + (100 + (oid % 9000)) },
                     { "counter_pin", (100 + (oid % 9000)).ToString(CultureInfo.InvariantCulture) },
-                    { "order_status", ordSt == "completed" ? "completed" : (isPaid ? "printing" : "pending_at_counter") },
+                    { "order_status", trackedOrderStatus },
                     { "is_paid", isPaid },
                     { "payment_status", isPaid ? "paid" : "pending" },
+                    { "payment_mode", "Counter" },
+                    { "customer_marked_paid", false },
                     { "total_amount", ord != null && ord.ContainsKey("total_amount") ? ord["total_amount"] : "6.00" },
                     { "telemetry", new Dictionary<string, object>
                         {
-                            { "status", ordSt == "completed" ? "completed" : "printing" },
-                            { "stage", ordSt == "completed" ? "completed" : "printing" },
-                            { "pages_printed", ordSt == "completed" ? totPages : Math.Max(1, totPages - 1) },
-                            { "printed_pages", ordSt == "completed" ? totPages : Math.Max(1, totPages - 1) },
+                            { "status", telemStage },
+                            { "stage", telemStage },
+                            { "pages_printed", printedPages },
+                            { "printed_pages", printedPages },
                             { "total_pages", totPages },
-                            { "percent", ordSt == "completed" ? 100 : 75 },
+                            { "percent", percent },
                             { "current_file_index", 1 },
-                            { "total_files", 1 },
-                            { "current_file_name", "PrintAway_Document.pdf" },
+                            { "total_files", totFiles },
+                            { "current_file_name", curFileName },
                             { "printer_name", "PrintAway C# Spooler (" + shopName + ")" }
                         }
                     }
+                });
+                return true;
+            }
+
+            if (method == "GET" && path.StartsWith("/api/customer/order-invoice/"))
+            {
+                string[] segs = path.Split(new[] { '/' }, StringSplitOptions.RemoveEmptyEntries);
+                long invOid = 0;
+                for (int i = 0; i < segs.Length; i++)
+                {
+                    if (long.TryParse(segs[i], NumberStyles.Integer, CultureInfo.InvariantCulture, out invOid)) break;
+                }
+                var ord = BuildOrderFromPrintAwayRow(invOid);
+                if (ord == null)
+                {
+                    WriteError(res, 404, "ORDER_NOT_FOUND", "Invoice not found.");
+                    return true;
+                }
+                WriteJson(res, 200, new Dictionary<string, object>
+                {
+                    { "status", "success" },
+                    { "order_id", invOid },
+                    { "order_number", ord["order_id"] },
+                    { "shop_name", shopName },
+                    { "customer_name", ord["customer_name"] },
+                    { "customer_mobile", ord["customer_mobile"] },
+                    { "total_amount", ord["total_amount"] },
+                    { "payment_status", ord["payment_status"] },
+                    { "created_at", ord["created_at"] },
+                    { "items", ord["items"] }
                 });
                 return true;
             }
@@ -2200,10 +2540,10 @@ namespace PrintAway.Web
                             {
                                 AutoApproveAndDispatchPaidOrder(oid, "CASH approved from Desktop Cockpit");
                             }
-                            else if (targetSt == "completed" || targetSt == "ready_to_shipment")
+                            else if (targetSt == "completed" || targetSt == "ready_to_shipment" || targetSt == "delivered")
                             {
                                 string rErr;
-                                _repo.AdminMarkOrderReadyForPickup(oid, sysAdmin, out rErr);
+                                _repo.AdminForceCompleteOrder(oid, sysAdmin, out rErr);
                             }
                         }
                         var ord = BuildOrderFromPrintAwayRow(oid);
@@ -2218,10 +2558,10 @@ namespace PrintAway.Web
                         WriteJson(res, 200, BuildOrderFromPrintAwayRow(oid) ?? new Dictionary<string, object> { { "ok", true } });
                         return true;
                     }
-                    if (action == "complete" || action == "ready" || action == "mark-printed")
+                    if (action == "complete" || action == "ready" || action == "mark-printed" || action == "force-complete")
                     {
                         string rErr;
-                        _repo.AdminMarkOrderReadyForPickup(oid, sysAdmin, out rErr);
+                        _repo.AdminForceCompleteOrder(oid, sysAdmin, out rErr);
                         WriteJson(res, 200, BuildOrderFromPrintAwayRow(oid) ?? new Dictionary<string, object> { { "ok", true } });
                         return true;
                     }
@@ -2232,12 +2572,56 @@ namespace PrintAway.Web
                         WriteJson(res, 200, BuildOrderFromPrintAwayRow(oid) ?? new Dictionary<string, object> { { "ok", true } });
                         return true;
                     }
+                    if (action == "request-payment")
+                    {
+                        WriteJson(res, 200, new Dictionary<string, object> { { "ok", true }, { "status", "payment_requested" }, { "order_id", oid } });
+                        return true;
+                    }
+                    if (action == "assign-delivery-boy")
+                    {
+                        WriteJson(res, 200, BuildOrderFromPrintAwayRow(oid) ?? new Dictionary<string, object> { { "ok", true } });
+                        return true;
+                    }
                     if (action == "telemetry" || action == "mark-seen")
                     {
                         WriteJson(res, 200, new Dictionary<string, object> { { "ok", true } });
                         return true;
                     }
                 }
+            }
+
+            if (path.StartsWith("/api/vendor/order-item-status/"))
+            {
+                string[] segs = path.Split(new[] { '/' }, StringSplitOptions.RemoveEmptyEntries);
+                long itemId = 0;
+                if (segs.Length >= 4) long.TryParse(segs[3], NumberStyles.Integer, CultureInfo.InvariantCulture, out itemId);
+                long mappedOid = itemId >= 10 ? (itemId / 10) : itemId;
+                var sysAdmin = new Dictionary<string, object> { { "user_id", 1L }, { "username", "desktop-cockpit" }, { "role", "owner" } };
+                var body = (method == "POST" || method == "PUT" || method == "PATCH") ? ReadJsonBody(req) : new Dictionary<string, object>();
+                string targetSt = GetString(body, "status", "accepted");
+                if (mappedOid > 0)
+                {
+                    if (targetSt == "accepted" || targetSt == "confirmed")
+                        AutoApproveAndDispatchPaidOrder(mappedOid, "CASH item accepted from Desktop Cockpit");
+                    else if (targetSt == "delivered" || targetSt == "completed")
+                    {
+                        string rErr;
+                        _repo.AdminForceCompleteOrder(mappedOid, sysAdmin, out rErr);
+                    }
+                    else if (targetSt == "cancelled" || targetSt == "rejected")
+                    {
+                        string cErr;
+                        _repo.AdminCancelBeforePrint(mappedOid, sysAdmin, "Cancelled from Desktop Cockpit", out cErr);
+                    }
+                }
+                WriteJson(res, 200, new Dictionary<string, object> { { "ok", true }, { "id", itemId }, { "status", targetSt } });
+                return true;
+            }
+
+            if (path.StartsWith("/api/vendor/order-item-tracking/"))
+            {
+                WriteJson(res, 200, new Dictionary<string, object> { { "ok", true }, { "status", "accepted" }, { "events", new object[0] } });
+                return true;
             }
 
             // 7. Hardware Spooler Bridge (/api/bridge/printers, /api/bridge/print-silent, /api/bridge/spooler-queue)
@@ -2294,9 +2678,26 @@ namespace PrintAway.Web
 
                 byte[] pdfBytes = null;
                 string fn, fErr;
-                if (oid > 0)
+                string rawFileUrl = GetString(body, "url", GetString(body, "fileUrl", GetString(body, "pdfUrl", "")));
+                long reqFileId = GetLong(body, "fileId", 0);
+                string urlSeg = ExtractLocalFileSegmentFromUrl(rawFileUrl);
+                long urlOid, urlOfId;
+                string urlFn;
+                if (!string.IsNullOrEmpty(urlSeg) && TryParseOrderFileSegment(urlSeg, out urlOid, out urlOfId, out urlFn) && urlOfId > 0)
+                {
+                    pdfBytes = _repo.GetOrderFilePdfBytesByOrderFileId(urlOid, urlOfId, out fn, out fErr);
+                    if (oid <= 0) oid = urlOid;
+                }
+                if ((pdfBytes == null || pdfBytes.Length == 0) && oid > 0 && reqFileId > 0)
+                {
+                    pdfBytes = _repo.GetOrderFilePdfBytesByOrderFileId(oid, reqFileId, out fn, out fErr);
+                }
+                if ((pdfBytes == null || pdfBytes.Length == 0) && oid > 0)
                 {
                     pdfBytes = _repo.GetOrderPdfBytesForAdmin(oid, out fn, out fErr);
+                }
+                if (oid > 0)
+                {
                     // Also ensure the order is approved/marked in SQLite
                     AutoApproveAndDispatchPaidOrder(oid, "Silent Print from Desktop Cockpit", targetPrinter);
                 }
@@ -2468,6 +2869,45 @@ namespace PrintAway.Web
             }
             if (path.StartsWith("/api/vendor/company-profile"))
             {
+                if (method == "PATCH" || method == "PUT" || method == "POST")
+                {
+                    string ct = req.ContentType ?? "";
+                    if (ct.IndexOf("multipart/form-data", StringComparison.OrdinalIgnoreCase) >= 0)
+                    {
+                        string imgErr;
+                        if (!HandleShopProfileImageUploadRequest(req, res, out imgErr))
+                        {
+                            WriteError(res, 400, "INVALID_PROFILE_IMAGE", imgErr ?? "Could not upload profile image.");
+                            return true;
+                        }
+                    }
+                    else
+                    {
+                        var body = ReadJsonBody(req);
+                        string newName = GetString(body, "company_name", GetString(body, "name", null));
+                        string newUpi = GetString(body, "upi_id", null);
+                        if (!string.IsNullOrWhiteSpace(newName))
+                        {
+                            _repo.UpdateShopAndPrinterControls(null, null, null, null, "desktop-cockpit", shopName: newName.Trim());
+                        }
+                        if (newUpi != null)
+                        {
+                            _repo.Db.ExecuteNonQuery("UPDATE shops SET upi_vpa = @u WHERE id = 1;",
+                                new Dictionary<string, object> { { "u", string.IsNullOrWhiteSpace(newUpi) ? (object)DBNull.Value : newUpi.Trim() } });
+                        }
+                        if (body.ContainsKey("profile_image") && string.IsNullOrWhiteSpace(Convert.ToString(body["profile_image"])))
+                        {
+                            _repo.ClearShopProfileImage();
+                        }
+                    }
+                    // Reload status after update
+                    shopStatus = _repo.GetShopAndAvailabilityStatus();
+                    shopName = (shopStatus != null && shopStatus.ContainsKey("shopName") && shopStatus["shopName"] != null)
+                        ? Convert.ToString(shopStatus["shopName"]) : shopName;
+                    upiVpa = (shopStatus != null && shopStatus.ContainsKey("upiVpa") && shopStatus["upiVpa"] != null)
+                        ? Convert.ToString(shopStatus["upiVpa"]) : upiVpa;
+                }
+
                 WriteJson(res, 200, new Dictionary<string, object>
                 {
                     { "id", 1 },
@@ -2476,6 +2916,7 @@ namespace PrintAway.Web
                     { "business_type", "xerox" },
                     { "phone", "9876543210" },
                     { "upi_id", upiVpa },
+                    { "profile_image", BuildShopProfileImageUrl(req, false) },
                     { "address_line_1", "PrintAway Station (" + shopSlug + ")" },
                     { "city", "India" },
                     { "state", "India" },
@@ -2502,6 +2943,31 @@ namespace PrintAway.Web
             if (path == "/api/vendor/deliveryboys" || path == "/api/vendor/shifts" || path == "/api/vendor/quick-note")
             {
                 WriteJson(res, 200, new object[0]);
+                return true;
+            }
+            if (path == "/api/vendor/deliverymode")
+            {
+                WriteJson(res, 200, new Dictionary<string, object>
+                {
+                    { "delivery_mode", "on_shop_order" },
+                    { "kiosk_enabled", true },
+                    { "status", "ok" }
+                });
+                return true;
+            }
+            if (path == "/api/vendor/kiosk-hardware-capabilities")
+            {
+                var winQueues = PdfAndPrinterEngine.DiscoverWindowsQueues();
+                var qNames = new List<string>();
+                foreach (var q in winQueues) qNames.Add(q.QueueName);
+                WriteJson(res, 200, new Dictionary<string, object>
+                {
+                    { "ok", true },
+                    { "supported_paper_sizes", new[] { "A4", "Legal", "Letter", "A3", "4x6" } },
+                    { "supports_duplex", true },
+                    { "supports_color", true },
+                    { "printers", qNames.ToArray() }
+                });
                 return true;
             }
             if (path.StartsWith("/api/vendor/products"))
@@ -2614,8 +3080,75 @@ namespace PrintAway.Web
             string paperSize = Convert.ToString(r["paper_size"]) ?? "A4";
             double totalAmt = r["total_amount_inr"] != null && r["total_amount_inr"] != DBNull.Value ? Convert.ToDouble(r["total_amount_inr"], CultureInfo.InvariantCulture) : (pageCount * copies * 2.0);
             string totalStr = totalAmt.ToString("0.00", CultureInfo.InvariantCulture);
-            // Relative path without /api prefix so cockpit bundles prepending /api resolve cleanly to /api/files/{id}/{name}
-            string fileUrl = "/files/" + id + "/" + Uri.EscapeDataString(fileName);
+
+            var orderFiles = _repo.GetOrderFiles(id);
+            var filesList = new List<Dictionary<string, object>>();
+            int totalPagesSum = 0;
+            int totalImpressionsSum = 0;
+            if (orderFiles != null && orderFiles.Count > 0)
+            {
+                for (int fi = 0; fi < orderFiles.Count; fi++)
+                {
+                    var ofRow = orderFiles[fi];
+                    long ofId = Convert.ToInt64(ofRow["id"], CultureInfo.InvariantCulture);
+                    string ofName = Convert.ToString(ofRow["original_filename"] ?? fileName);
+                    int ofPages = Convert.ToInt32(ofRow["page_count"], CultureInfo.InvariantCulture);
+                    int ofCopies = Convert.ToInt32(ofRow["copies"], CultureInfo.InvariantCulture);
+                    string ofColor = Convert.ToString(ofRow["color_mode"] ?? colorMode);
+                    string ofDuplex = Convert.ToString(ofRow["duplex_mode"] ?? duplexMode);
+                    bool ofIsDuplex = ofDuplex.IndexOf("TwoSided", StringComparison.OrdinalIgnoreCase) >= 0;
+                    string ofPaper = Convert.ToString(ofRow["paper_size"] ?? paperSize);
+                    string ofRange = Convert.ToString(ofRow["page_range_spec"] ?? "all");
+                    string ofInstr = Convert.ToString(ofRow.ContainsKey("instructions") && ofRow["instructions"] != null ? ofRow["instructions"] : "");
+                    string ofUrl = "/files/" + id + "/f" + ofId + "/" + Uri.EscapeDataString(ofName);
+
+                    totalPagesSum += ofPages;
+                    totalImpressionsSum += (ofPages * ofCopies);
+
+                    filesList.Add(new Dictionary<string, object>
+                    {
+                        { "id", ofId },
+                        { "file", ofUrl },
+                        { "file_url", ofUrl },
+                        { "file_name", ofName },
+                        { "page_count", ofPages },
+                        { "total_pages", ofPages },
+                        { "number_of_copies", ofCopies },
+                        { "color_mode", ofColor },
+                        { "sided", ofIsDuplex ? "both" : "single" },
+                        { "page_size", ofPaper },
+                        { "page_numbers", ofRange },
+                        { "instructions", ofInstr },
+                        { "orientation", "portrait" }
+                    });
+                }
+            }
+            else
+            {
+                // Relative path without /api prefix so cockpit bundles prepending /api resolve cleanly to /api/files/{id}/{name}
+                string fileUrl = "/files/" + id + "/" + Uri.EscapeDataString(fileName);
+                totalPagesSum = pageCount;
+                totalImpressionsSum = pageCount * copies;
+                filesList.Add(new Dictionary<string, object>
+                {
+                    { "id", id * 1000 + 1 },
+                    { "file", fileUrl },
+                    { "file_url", fileUrl },
+                    { "file_name", fileName },
+                    { "page_count", pageCount },
+                    { "total_pages", pageCount },
+                    { "number_of_copies", copies },
+                    { "color_mode", colorMode },
+                    { "sided", isDuplex ? "both" : "single" },
+                    { "page_size", paperSize },
+                    { "orientation", "portrait" }
+                });
+            }
+
+            string productSummary = filesList.Count > 1
+                ? (filesList.Count + " Documents (" + totalPagesSum + "p total)")
+                : (paperSize + " " + colorMode.ToUpperInvariant() + " " + (isDuplex ? "Double-Sided" : "Single-Sided") + " Print (" + pageCount + "p × " + copies + ")");
+            string primaryFileName = filesList.Count > 0 ? Convert.ToString(filesList[0]["file_name"]) : fileName;
 
             return new Dictionary<string, object>
             {
@@ -2655,11 +3188,11 @@ namespace PrintAway.Web
                             { "price", totalStr },
                             { "sales_price", totalStr },
                             { "total_price", totalStr },
-                            { "product_name", paperSize + " " + colorMode.ToUpperInvariant() + " " + (isDuplex ? "Double-Sided" : "Single-Sided") + " Print (" + pageCount + "p × " + copies + ")" },
+                            { "product_name", productSummary },
                             { "product_details", new Dictionary<string, object>
                                 {
                                     { "id", 501 },
-                                    { "name", paperSize + " " + colorMode.ToUpperInvariant() + " " + (isDuplex ? "Double-Sided" : "Single-Sided") + " Print" },
+                                    { "name", filesList.Count > 1 ? (filesList.Count + " Documents Batch Print") : (paperSize + " " + colorMode.ToUpperInvariant() + " " + (isDuplex ? "Double-Sided" : "Single-Sided") + " Print") },
                                     { "product_type", "print" }
                                 }
                             },
@@ -2671,25 +3204,8 @@ namespace PrintAway.Web
                                     { "color_mode", colorMode },
                                     { "sided", isDuplex ? "both" : "single" },
                                     { "page_size", paperSize },
-                                    { "total_pages", pageCount },
-                                    { "files", new object[]
-                                        {
-                                            new Dictionary<string, object>
-                                            {
-                                                { "id", id * 1000 + 1 },
-                                                { "file", fileUrl },
-                                                { "file_url", fileUrl },
-                                                { "file_name", fileName },
-                                                { "page_count", pageCount },
-                                                { "total_pages", pageCount },
-                                                { "number_of_copies", copies },
-                                                { "color_mode", colorMode },
-                                                { "sided", isDuplex ? "both" : "single" },
-                                                { "page_size", paperSize },
-                                                { "orientation", "portrait" }
-                                            }
-                                        }
-                                    },
+                                    { "total_pages", totalPagesSum },
+                                    { "files", filesList.ToArray() },
                                     { "add_ons_details", new object[0] }
                                 }
                             }
@@ -2701,9 +3217,11 @@ namespace PrintAway.Web
                         { "stage", telemStage },
                         { "status", telemStage },
                         { "message", telemMsg },
-                        { "printed_pages", orderStatus == "completed" ? (pageCount * copies) : 1 },
-                        { "pages_printed", orderStatus == "completed" ? (pageCount * copies) : 1 },
-                        { "total_pages", pageCount * copies }
+                        { "printed_pages", orderStatus == "completed" ? totalImpressionsSum : 1 },
+                        { "pages_printed", orderStatus == "completed" ? totalImpressionsSum : 1 },
+                        { "total_pages", totalImpressionsSum },
+                        { "total_files", filesList.Count },
+                        { "current_file_name", primaryFileName }
                     }
                 }
             };
@@ -2744,7 +3262,14 @@ namespace PrintAway.Web
 
         private static bool TryParseOrderFileSegment(string fileSeg, out long orderId, out string fileName)
         {
+            long ignoredOfId;
+            return TryParseOrderFileSegment(fileSeg, out orderId, out ignoredOfId, out fileName);
+        }
+
+        private static bool TryParseOrderFileSegment(string fileSeg, out long orderId, out long orderFileId, out string fileName)
+        {
             orderId = 0;
+            orderFileId = 0;
             fileName = "";
             if (string.IsNullOrWhiteSpace(fileSeg)) return false;
 
@@ -2755,7 +3280,20 @@ namespace PrintAway.Web
                 string idPart = trimmed.Substring(0, sepIdx);
                 if (long.TryParse(idPart, NumberStyles.Integer, CultureInfo.InvariantCulture, out orderId) && orderId > 0)
                 {
-                    fileName = Uri.UnescapeDataString(trimmed.Substring(sepIdx + 1));
+                    string rest = trimmed.Substring(sepIdx + 1);
+                    if (rest.StartsWith("f", StringComparison.OrdinalIgnoreCase))
+                    {
+                        int subSep = rest.IndexOf('/');
+                        string ofIdPart = subSep > 1 ? rest.Substring(1, subSep - 1) : rest.Substring(1);
+                        long parsedOfId;
+                        if (long.TryParse(ofIdPart, NumberStyles.Integer, CultureInfo.InvariantCulture, out parsedOfId) && parsedOfId > 0)
+                        {
+                            orderFileId = parsedOfId;
+                            fileName = subSep > 1 ? Uri.UnescapeDataString(rest.Substring(subSep + 1)) : "";
+                            return true;
+                        }
+                    }
+                    fileName = Uri.UnescapeDataString(rest);
                     return true;
                 }
             }
@@ -2927,6 +3465,92 @@ namespace PrintAway.Web
             WriteBytes(res, 200, mime, bytes);
         }
 
+        private string BuildShopProfileImageUrl(HttpListenerRequest req, bool absoluteForCrossOrigin)
+        {
+            string ver = _repo.GetShopProfileImageVersion();
+            if (string.IsNullOrWhiteSpace(ver)) return null;
+
+            string relUrl = "/api/shop/profile-image?v=" + Uri.EscapeDataString(ver);
+            if (!absoluteForCrossOrigin || req == null) return relUrl;
+
+            try
+            {
+                string host = req.Headers["X-Forwarded-Host"] ?? req.Headers["Host"] ?? (req.Url != null ? req.Url.Authority : "");
+                if (!string.IsNullOrWhiteSpace(host))
+                {
+                    string h = host.Trim();
+                    bool isLoopbackHost = h.StartsWith("127.0.0.1", StringComparison.OrdinalIgnoreCase)
+                        || h.StartsWith("localhost", StringComparison.OrdinalIgnoreCase)
+                        || h.StartsWith("[::1]", StringComparison.OrdinalIgnoreCase);
+                    if (!isLoopbackHost)
+                    {
+                        return "https://" + h + relUrl;
+                    }
+                }
+            }
+            catch { }
+            return relUrl;
+        }
+
+        private bool HandleShopProfileImageUploadRequest(HttpListenerRequest req, HttpListenerResponse res, out string errorMsg)
+        {
+            errorMsg = null;
+            const long MaxProfileBytes = 6L * 1024 * 1024;
+            if (req.ContentLength64 > MaxProfileBytes)
+            {
+                errorMsg = "Profile image exceeds 5 MB limit.";
+                return false;
+            }
+            bool exceeded;
+            byte[] body = ReadBoundedRequestBytes(req.InputStream, MaxProfileBytes, out exceeded);
+            if (exceeded || body == null)
+            {
+                errorMsg = "Profile image payload exceeds limit.";
+                return false;
+            }
+            var mp = ParseMultipartForm(body, req.ContentType ?? "");
+            if (mp != null && mp.Files.Count > 0)
+            {
+                MultipartFilePart picked = mp.Files[0];
+                foreach (var f in mp.Files)
+                {
+                    if (string.Equals(f.FieldName, "profile_image", StringComparison.OrdinalIgnoreCase))
+                    {
+                        picked = f;
+                        break;
+                    }
+                }
+                return _repo.SaveShopProfileImage(picked.FileName, picked.Bytes, out errorMsg) != null;
+            }
+            if (mp != null && mp.Fields != null && mp.Fields.ContainsKey("profile_image") && string.IsNullOrWhiteSpace(mp.Fields["profile_image"]))
+            {
+                _repo.ClearShopProfileImage();
+                return true;
+            }
+            errorMsg = "No profile_image file provided.";
+            return false;
+        }
+
+        private static byte[] ReadBoundedRequestBytes(Stream input, long maxBytes, out bool exceededLimit)
+        {
+            exceededLimit = false;
+            using (var ms = new MemoryStream())
+            {
+                byte[] buf = new byte[65536];
+                int read;
+                while ((read = input.Read(buf, 0, buf.Length)) > 0)
+                {
+                    if (ms.Length + read > maxBytes)
+                    {
+                        exceededLimit = true;
+                        return null;
+                    }
+                    ms.Write(buf, 0, read);
+                }
+                return ms.ToArray();
+            }
+        }
+
         private static string ReadRawBody(HttpListenerRequest req)
         {
             using (var sr = new StreamReader(req.InputStream, Encoding.UTF8))
@@ -2935,9 +3559,45 @@ namespace PrintAway.Web
             }
         }
 
+        private sealed class KioskSubmittedDoc
+        {
+            public int Index;
+            public string FileToken;
+            public byte[] RawBytes;
+            public string FileName;
+            public int Copies;
+            public string ColorMode;
+            public string Sides;
+            public string PaperSize;
+            public string PageRange;
+            public string Instructions;
+        }
+
+        private static int ExtractFileIndexFromFieldName(string fieldName, int fallbackIndex)
+        {
+            if (string.IsNullOrWhiteSpace(fieldName)) return fallbackIndex;
+            int lb = fieldName.IndexOf('[');
+            int rb = lb >= 0 ? fieldName.IndexOf(']', lb + 1) : -1;
+            if (lb >= 0 && rb > lb + 1)
+            {
+                int parsed;
+                if (int.TryParse(fieldName.Substring(lb + 1, rb - lb - 1), NumberStyles.Integer, CultureInfo.InvariantCulture, out parsed) && parsed >= 0)
+                    return parsed;
+            }
+            return fallbackIndex;
+        }
+
+        public sealed class MultipartFilePart
+        {
+            public string FieldName;
+            public string FileName;
+            public byte[] Bytes;
+        }
+
         public sealed class MultipartFormResult
         {
             public Dictionary<string, string> Fields = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            public List<MultipartFilePart> Files = new List<MultipartFilePart>();
             public byte[] FileBytes;
             public string FileName;
             public int FileCount;
@@ -2990,23 +3650,31 @@ namespace PrintAway.Web
                     int fnIdx = hdrText.IndexOf("filename=\"", StringComparison.OrdinalIgnoreCase);
                     if (fnIdx >= 0)
                     {
-                        result.FileCount++;
-                        if (result.FileBytes != null)
-                        {
-                            pos = next;
-                            continue;
-                        }
                         fnIdx += 10;
                         int fnEnd = hdrText.IndexOf('"', fnIdx);
-                        if (fnEnd > fnIdx)
-                        {
-                            result.FileName = Path.GetFileName(hdrText.Substring(fnIdx, fnEnd - fnIdx));
-                        }
+                        string partFileName = fnEnd > fnIdx
+                            ? Path.GetFileName(hdrText.Substring(fnIdx, fnEnd - fnIdx))
+                            : "document.pdf";
+                        byte[] partBytes = null;
                         if (dataLen > 0)
                         {
-                            var fileBuf = new byte[dataLen];
-                            Buffer.BlockCopy(body, dataStart, fileBuf, 0, dataLen);
-                            result.FileBytes = fileBuf;
+                            partBytes = new byte[dataLen];
+                            Buffer.BlockCopy(body, dataStart, partBytes, 0, dataLen);
+                        }
+                        if (partBytes != null && partBytes.Length > 0)
+                        {
+                            result.Files.Add(new MultipartFilePart
+                            {
+                                FieldName = fieldName ?? "",
+                                FileName = partFileName,
+                                Bytes = partBytes
+                            });
+                            result.FileCount = result.Files.Count;
+                            if (result.FileBytes == null)
+                            {
+                                result.FileName = partFileName;
+                                result.FileBytes = partBytes;
+                            }
                         }
                     }
                     else if (!string.IsNullOrEmpty(fieldName) && dataLen >= 0)

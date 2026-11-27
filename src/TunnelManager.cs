@@ -547,6 +547,10 @@ namespace PrintAway.Tunnel
             {
                 if (_disposed) return;
                 Log("Restarting Cloudflare Tunnel connection...");
+                if (_currentMode == "development_quick" && (_state == TunnelState.COOLDOWN || _rateLimitHits > 0))
+                {
+                    _quickViaRelay = !_quickViaRelay;
+                }
                 _retryCount = 0;
                 _rateLimitHits = 0;
                 _consecutiveHealthFailures = 0;
@@ -1131,9 +1135,25 @@ namespace PrintAway.Tunnel
             TunnelState nextState;
             string routeNote = "Cloudflare-only, no third-party fallback";
 
-            if (isRateLimit)
+            if (isRateLimit && _currentMode == "development_quick" && !_quickRouteTriedAlternate)
+            {
+                // Immediate Cloudflare-internal fallback: flip direct api.trycloudflare.com <-> PrintAway Vercel relay
+                _quickRouteTriedAlternate = true;
+                _quickViaRelay = !_quickViaRelay;
+                delayMs = 1500;
+                nextState = TunnelState.RECONNECTING;
+                routeNote = _quickViaRelay
+                    ? "429 on direct API — switching Cloudflare sign-up to PrintAway relay"
+                    : "429 on relay — switching Cloudflare sign-up to direct trycloudflare.com";
+            }
+            else if (isRateLimit)
             {
                 _rateLimitHits++;
+                if (_currentMode == "development_quick")
+                {
+                    _quickRouteTriedAlternate = false;
+                    _quickViaRelay = !_quickViaRelay;
+                }
                 if (retryAfterSeconds > 0)
                 {
                     delayMs = retryAfterSeconds * 1000;
@@ -1423,6 +1443,8 @@ namespace PrintAway.Tunnel
                 _lastStderrErrorGen = 0;
                 _retryCount = 0;
                 _rateLimitHits = 0;
+                _quickViaRelay = false;
+                _quickRouteTriedAlternate = false;
                 _nextRetryUtc = null;
                 _cooldownUntilUtc = DateTime.MinValue;
                 if (state == TunnelState.CONNECTED) _lastSuccessfulHealthCheckUtc = DateTime.UtcNow;

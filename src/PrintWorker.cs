@@ -94,6 +94,125 @@ namespace PrintAway.Worker
             }
 
             string dlErr;
+            var multiFiles = _repo.GetJobFilesForWorker(jobId, leaseToken, out dlErr);
+            if (!string.IsNullOrEmpty(dlErr))
+            {
+                _repo.RecordWorkerJobEvent(jobId, leaseToken, "failed", null, "PDF download failed: " + dlErr, out evErr);
+                return new Dictionary<string, object>
+                {
+                    { "claimed", true },
+                    { "jobId", jobId },
+                    { "orderId", orderId },
+                    { "state", "failed" },
+                    { "error", dlErr }
+                };
+            }
+
+            if (multiFiles != null && multiFiles.Count > 1)
+            {
+                bool effectiveSimMulti = _simulateSpoolerOnly || string.Equals(_repo.GetDispatchMode(), "simulation", StringComparison.OrdinalIgnoreCase);
+                if (simulateCrashMidDownload)
+                {
+                    return new Dictionary<string, object>
+                    {
+                        { "claimed", true },
+                        { "jobId", jobId },
+                        { "orderId", orderId },
+                        { "simulatedCrash", "mid_download" }
+                    };
+                }
+
+                int sumSides = 0;
+                int sumSheets = 0;
+                int? lastSpoolId = null;
+
+                for (int fi = 0; fi < multiFiles.Count; fi++)
+                {
+                    var mf = multiFiles[fi];
+                    byte[] fBytes = (byte[])mf["pdfBytes"];
+                    int fPages = Convert.ToInt32(mf["pageCount"], CultureInfo.InvariantCulture);
+                    int fCopies = Convert.ToInt32(mf["copies"], CultureInfo.InvariantCulture);
+                    string fRange = Convert.ToString(mf["pageRange"] ?? "all");
+                    string fDuplex = Convert.ToString(mf["duplexMode"] ?? duplexMode);
+                    string fColor = Convert.ToString(mf["colorMode"] ?? colorMode);
+                    string fPaper = Convert.ToString(mf["paperSize"] ?? paperSize);
+                    string fName = Convert.ToString(mf["fileName"] ?? ("doc_" + (fi + 1) + ".pdf"));
+
+                    _repo.RecordWorkerJobEvent(jobId, leaseToken, "rendering", null,
+                        string.Format(CultureInfo.InvariantCulture, "Rendering file {0}/{1}: {2} ({3}, {4})",
+                            fi + 1, multiFiles.Count, fName, fPaper, fColor == "color" ? "Color" : "B&W"), out evErr);
+
+                    string fNormRange, fRangeErr;
+                    List<int> fPagesList = PdfAndPrinterEngine.ParseAndValidatePageRange(fRange, fPages, out fNormRange, out fRangeErr);
+
+                    var fDisp = PdfAndPrinterEngine.DispatchPrintJob(
+                        targetQueue,
+                        string.Format(CultureInfo.InvariantCulture, "{0}-F{1}", orderCode, fi + 1),
+                        fBytes,
+                        fPagesList,
+                        fCopies,
+                        fDuplex,
+                        effectiveSimMulti,
+                        fColor,
+                        fPaper,
+                        orientation,
+                        pagesPerSheet,
+                        collate);
+
+                    if (!fDisp.Dispatched)
+                    {
+                        _repo.RecordWorkerJobEvent(jobId, leaseToken, "reconciliation_required", null, fDisp.ErrorMessage, out evErr);
+                        return new Dictionary<string, object>
+                        {
+                            { "claimed", true },
+                            { "jobId", jobId },
+                            { "orderId", orderId },
+                            { "state", "reconciliation_required" },
+                            { "error", fDisp.ErrorMessage }
+                        };
+                    }
+
+                    sumSides += fDisp.PrintedSides;
+                    sumSheets += fDisp.PhysicalSheets;
+                    lastSpoolId = fDisp.WindowsSpoolerJobId;
+                }
+
+                if (simulateCrashAfterSpooler)
+                {
+                    return new Dictionary<string, object>
+                    {
+                        { "claimed", true },
+                        { "jobId", jobId },
+                        { "orderId", orderId },
+                        { "simulatedCrash", "after_spooler_accept" },
+                        { "windowsSpoolerJobId", lastSpoolId }
+                    };
+                }
+
+                _repo.RecordWorkerJobEvent(
+                    jobId,
+                    leaseToken,
+                    "submitted_to_spooler",
+                    lastSpoolId,
+                    string.Format(CultureInfo.InvariantCulture, "Dispatched {0} files to {1} (Sides={2}, Sheets={3}, Simulated={4})",
+                        multiFiles.Count, targetQueue, sumSides, sumSheets, effectiveSimMulti),
+                    out evErr);
+
+                return new Dictionary<string, object>
+                {
+                    { "claimed", true },
+                    { "jobId", jobId },
+                    { "orderId", orderId },
+                    { "orderCode", orderCode },
+                    { "state", "submitted_to_spooler" },
+                    { "windowsSpoolerJobId", lastSpoolId },
+                    { "targetQueueName", targetQueue },
+                    { "printedSides", sumSides },
+                    { "physicalSheets", sumSheets },
+                    { "fileCount", multiFiles.Count }
+                };
+            }
+
             byte[] pdfBytes = _repo.GetJobPdfBytesForWorker(jobId, leaseToken, out dlErr);
             if (pdfBytes == null)
             {

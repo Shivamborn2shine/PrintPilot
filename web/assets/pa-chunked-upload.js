@@ -10,7 +10,7 @@
   var COMPLETE_TIMEOUT_MS = 90000;
   var STATUS_TIMEOUT_MS = 5000;
   var RETRY_DELAYS_MS = [1500, 3000, 5000, 7000, 8000];
-  var KIOSK_ORDER_PATH_RE = /\/(?:api\/)?customer\/kiosk-order\/?$/i;
+  var KIOSK_ORDER_PATH_RE = /\/(?:api\/)?customer\/kiosk(?:-store)?-order\/?$/i;
 
   var origOpen = XMLHttpRequest.prototype.open;
   var origSend = XMLHttpRequest.prototype.send;
@@ -36,14 +36,26 @@
     });
   }
 
-  function sanitizeUploadId(raw) {
-    var s = String(raw || '').replace(/[^a-zA-Z0-9_-]/g, '_');
-    if (!s) {
-      s = 'pa_' + Date.now() + '_' + Math.random().toString(36).slice(2, 10);
-    } else if (!s.startsWith('pa_')) {
-      s = 'pa_' + s;
+  function sanitizeUploadId(raw, suffix) {
+    var base = String(raw || '').replace(/[^a-zA-Z0-9_-]/g, '_');
+    if (!base) {
+      base = 'pa_' + Date.now() + '_' + Math.random().toString(36).slice(2, 10);
+    } else if (!base.startsWith('pa_')) {
+      base = 'pa_' + base;
     }
-    return s.slice(0, 60);
+    var suf = suffix ? String(suffix).replace(/[^a-zA-Z0-9_-]/g, '') : '';
+    var maxBase = Math.max(8, 60 - suf.length);
+    return base.slice(0, maxBase) + suf;
+  }
+
+  function extractFileIndex(fieldKey, fallbackIndex) {
+    var m = String(fieldKey || '').match(/\[(\d+)\]/);
+    return m ? Number(m[1]) : fallbackIndex;
+  }
+
+  function fileDedupSignature(blob) {
+    if (!blob) return '';
+    return String(blob.name || '') + '|' + String(blob.size || 0) + '|' + String(blob.lastModified || 0);
   }
 
   function isRetryableStatus(status) {
@@ -205,71 +217,113 @@
     return lastResp;
   }
 
-  async function runChunkedOrderSubmit(xhr, originalFormData, fileEntry, clientRequestId) {
+  async function runChunkedOrderSubmit(xhr, originalFormData, fileEntries, clientRequestId) {
     var targetUrl = new URL(xhr._paUrl, window.location.href);
     var origin = targetUrl.origin;
-    var file = fileEntry.value;
-    var fileName = (file && file.name) ? file.name : 'document.pdf';
-    var totalSize = Math.max(1, file.size || 0);
-    var totalChunks = Math.max(1, Math.ceil(totalSize / CHUNK_SIZE));
-    var uploadId = sanitizeUploadId(clientRequestId);
 
-    emitUploadProgress(xhr, Math.max(1, Math.round(totalSize * 0.02)), totalSize);
+    // Deduplicate identical File/Blob objects across multiple print lines
+    var uniqueFiles = [];
+    var entryToUniqueIdx = [];
+    var sigToUniqueIdx = Object.create(null);
 
-    // Phase 1: Resume check (ScanDrop-style)
-    var receivedSet = new Set();
-    var alreadyCompletedResult = null;
-    try {
-      var stResp = await nativeXhrRequest({
-        method: 'GET',
-        url: origin + '/api/uploads/status?uploadId=' + encodeURIComponent(uploadId),
-        timeoutMs: STATUS_TIMEOUT_MS
-      }, xhr);
-      if (xhr._paAborted) return;
-      if (stResp.status >= 200 && stResp.status < 300 && stResp.json && stResp.json.ok) {
-        if (stResp.json.completed && stResp.json.result && stResp.json.result.fileToken) {
-          alreadyCompletedResult = stResp.json.result;
-        } else if (Array.isArray(stResp.json.receivedChunks)) {
-          stResp.json.receivedChunks.forEach(function (idx) { receivedSet.add(Number(idx)); });
+    for (var i = 0; i < fileEntries.length; i++) {
+      var blob = fileEntries[i].value;
+      var refIdx = -1;
+      for (var j = 0; j < uniqueFiles.length; j++) {
+        if (uniqueFiles[j].blob === blob) { refIdx = j; break; }
+      }
+      if (refIdx < 0) {
+        var sig = fileDedupSignature(blob);
+        if (sig && Object.prototype.hasOwnProperty.call(sigToUniqueIdx, sig)) {
+          refIdx = sigToUniqueIdx[sig];
+        } else {
+          refIdx = uniqueFiles.length;
+          uniqueFiles.push({
+            blob: blob,
+            fileName: (blob && blob.name) ? blob.name : ('document_' + (refIdx + 1) + '.pdf'),
+            size: Math.max(1, (blob && blob.size) ? blob.size : 0),
+            uploadId: sanitizeUploadId(clientRequestId, '_f' + refIdx),
+            result: null
+          });
+          if (sig) sigToUniqueIdx[sig] = refIdx;
         }
       }
-    } catch (_) { /* ignore resume probe errors */ }
+      entryToUniqueIdx.push(refIdx);
+    }
 
-    var completedResult = alreadyCompletedResult;
+    var grandTotalBytes = uniqueFiles.reduce(function (sum, uf) { return sum + uf.size; }, 0);
+    grandTotalBytes = Math.max(1, grandTotalBytes);
+    emitUploadProgress(xhr, Math.max(1, Math.round(grandTotalBytes * 0.02)), grandTotalBytes);
 
-    // Phase 2: Sequential 2 MiB binary chunks with per-chunk retry + progress
-    if (!completedResult) {
-      var completedBytes = 0;
-      for (var i = 0; i < totalChunks; i++) {
+    var committedBytes = 0;
+
+    // Upload each unique file in resumable 2 MiB binary chunks (unlimited files per order)
+    for (var u = 0; u < uniqueFiles.length; u++) {
+      if (xhr._paAborted) return;
+      var uf = uniqueFiles[u];
+      var file = uf.blob;
+      var fileName = uf.fileName;
+      var totalSize = uf.size;
+      var totalChunks = Math.max(1, Math.ceil(totalSize / CHUNK_SIZE));
+      var uploadId = uf.uploadId;
+
+      // Phase 1: Resume check
+      var receivedSet = new Set();
+      var alreadyCompletedResult = null;
+      try {
+        var stResp = await nativeXhrRequest({
+          method: 'GET',
+          url: origin + '/api/uploads/status?uploadId=' + encodeURIComponent(uploadId),
+          timeoutMs: STATUS_TIMEOUT_MS
+        }, xhr);
         if (xhr._paAborted) return;
-        var start = i * CHUNK_SIZE;
+        if (stResp.status >= 200 && stResp.status < 300 && stResp.json && stResp.json.ok) {
+          if (stResp.json.completed && stResp.json.result && stResp.json.result.fileToken) {
+            alreadyCompletedResult = stResp.json.result;
+          } else if (Array.isArray(stResp.json.receivedChunks)) {
+            stResp.json.receivedChunks.forEach(function (idx) { receivedSet.add(Number(idx)); });
+          }
+        }
+      } catch (_) { /* ignore resume probe errors */ }
+
+      if (alreadyCompletedResult) {
+        uf.result = alreadyCompletedResult;
+        committedBytes += totalSize;
+        emitUploadProgress(xhr, Math.round(committedBytes * 0.88), grandTotalBytes);
+        continue;
+      }
+
+      // Phase 2: Sequential 2 MiB binary chunks
+      for (var c = 0; c < totalChunks; c++) {
+        if (xhr._paAborted) return;
+        var start = c * CHUNK_SIZE;
         var end = Math.min(totalSize, start + CHUNK_SIZE);
         var chunkSize = Math.max(1, end - start);
 
-        if (receivedSet.has(i)) {
-          completedBytes += chunkSize;
-          emitUploadProgress(xhr, Math.round(completedBytes * 0.88), totalSize);
+        if (receivedSet.has(c)) {
+          committedBytes += chunkSize;
+          emitUploadProgress(xhr, Math.round(committedBytes * 0.88), grandTotalBytes);
           continue;
         }
 
         var cResp = await uploadChunkWithRetry({
           origin: origin,
           uploadId: uploadId,
-          index: i,
+          index: c,
           total: totalChunks,
           blob: file.slice(start, end),
           fileName: fileName,
           clientRequestId: clientRequestId,
           onChunkBytes: function (loadedInChunk) {
-            var approx = Math.min(totalSize, completedBytes + Math.min(chunkSize, loadedInChunk));
-            emitUploadProgress(xhr, Math.round(approx * 0.88), totalSize);
+            var approx = Math.min(grandTotalBytes, committedBytes + Math.min(chunkSize, loadedInChunk));
+            emitUploadProgress(xhr, Math.round(approx * 0.88), grandTotalBytes);
           }
         }, xhr);
 
         if (xhr._paAborted || cResp.aborted) return;
 
         // Backward-compatibility fallback if an older station lacks /api/uploads/chunk
-        if (i === 0 && cResp.status === 404) {
+        if (u === 0 && c === 0 && cResp.status === 404) {
           origSend.call(xhr, originalFormData);
           return;
         }
@@ -279,12 +333,11 @@
           return;
         }
 
-        completedBytes += chunkSize;
-        emitUploadProgress(xhr, Math.round(completedBytes * 0.88), totalSize);
+        committedBytes += chunkSize;
+        emitUploadProgress(xhr, Math.round(committedBytes * 0.88), grandTotalBytes);
       }
 
-      // Phase 3: Finalize chunks on station (idempotent by uploadId)
-      emitUploadProgress(xhr, Math.round(totalSize * 0.92), totalSize);
+      // Phase 3: Finalize chunks for this file on station (idempotent by uploadId)
       var retriedMissingChunk = false;
       for (var attempt = 0; attempt <= 3; attempt++) {
         if (xhr._paAborted) return;
@@ -308,11 +361,10 @@
         if (xhr._paAborted || finResp.aborted) return;
 
         if (finResp.status >= 200 && finResp.status < 300 && finResp.json && finResp.json.fileToken) {
-          completedResult = finResp.json;
+          uf.result = finResp.json;
           break;
         }
 
-        // Self-heal once if station reported a missing chunk
         if (!retriedMissingChunk && finResp.status === 400 && finResp.json && finResp.json.errorCode === 'MISSING_CHUNK') {
           retriedMissingChunk = true;
           var recheck = await nativeXhrRequest({
@@ -347,24 +399,38 @@
         await waitUntilOnline(15000);
         await sleep(RETRY_DELAYS_MS[Math.min(attempt, RETRY_DELAYS_MS.length - 1)]);
       }
+
+      if (!uf.result || !uf.result.fileToken) {
+        deliverSyntheticError(xhr, 502, 'Upload Incomplete', { error: 'Station did not confirm uploaded document: ' + fileName });
+        return;
+      }
     }
 
-    if (!completedResult || !completedResult.fileToken) {
-      deliverSyntheticError(xhr, 502, 'Upload Incomplete', { error: 'Station did not confirm uploaded document.' });
-      return;
-    }
+    emitUploadProgress(xhr, Math.round(grandTotalBytes * 0.94), grandTotalBytes);
 
-    // Phase 4: Commit lightweight order (~1 KB FormData referencing uploaded_file_token)
+    // Phase 4: Build lightweight order commit referencing uploaded_files tokens
+    var uploadedManifest = fileEntries.map(function (fe, idx) {
+      var uInfo = uniqueFiles[entryToUniqueIdx[idx]];
+      return {
+        index: extractFileIndex(fe.key, idx),
+        fieldKey: fe.key,
+        fileToken: uInfo.result.fileToken,
+        fileName: uInfo.result.displayName || uInfo.fileName
+      };
+    });
+
     var lightForm = new FormData();
     originalFormData.forEach(function (val, key) {
-      if (key === fileEntry.key) return;
       if (typeof Blob !== 'undefined' && val instanceof Blob) return;
       lightForm.append(key, val);
     });
-    lightForm.append('uploaded_file_token', completedResult.fileToken);
-    lightForm.append('uploaded_file_name', completedResult.displayName || fileName);
+    lightForm.append('uploaded_files', JSON.stringify(uploadedManifest));
+    if (uploadedManifest.length > 0) {
+      lightForm.append('uploaded_file_token', uploadedManifest[0].fileToken);
+      lightForm.append('uploaded_file_name', uploadedManifest[0].fileName);
+    }
 
-    emitUploadProgress(xhr, Math.round(totalSize * 0.96), totalSize);
+    emitUploadProgress(xhr, Math.round(grandTotalBytes * 0.96), grandTotalBytes);
     origSend.call(xhr, lightForm);
   }
 
@@ -412,10 +478,10 @@
           }
         });
 
-        if (!isDemo && fileEntries.length === 1) {
+        if (!isDemo && fileEntries.length >= 1) {
           var clientReqId = String(body.get('client_request_id') || '').trim();
           var self = this;
-          runChunkedOrderSubmit(self, body, fileEntries[0], clientReqId).catch(function (err) {
+          runChunkedOrderSubmit(self, body, fileEntries, clientReqId).catch(function (err) {
             if (!self._paAborted) {
               deliverSyntheticError(self, 0, err && err.message ? err.message : 'Chunked Upload Failed', {
                 error: (err && err.message) ? err.message : 'Connection dropped during upload.'

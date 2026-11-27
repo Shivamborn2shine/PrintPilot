@@ -1,17 +1,18 @@
-const CACHE_NAME = 'printaway-kiosk-shell-v11';
+const CACHE_NAME = 'printaway-kiosk-shell-v13';
 const STATIC_SHELL_ASSETS = [
   '/',
   '/index.html',
-  '/assets/pa-chunked-upload.js?v=1',
+  '/assets/pa-chunked-upload.js?v=2',
   '/manifest.json?v=4',
-  '/assets/icon-maskable-512.png?v=3',
-  '/assets/icon-maskable-192.png?v=3',
-  '/assets/icon-512.png?v=3',
-  '/assets/icon-192.png?v=3',
-  '/assets/svindo-logo.png',
-  '/apple-touch-icon.png?v=3',
-  '/favicon-96x96.png?v=3',
-  '/favicon-48x48.png?v=3'
+  '/assets/icon-maskable-512.png?v=5',
+  '/assets/icon-maskable-192.png?v=5',
+  '/assets/icon-512.png?v=5',
+  '/assets/icon-192.png?v=5',
+  '/assets/favicon.svg?v=5',
+  '/assets/logo.png',
+  '/apple-touch-icon.png?v=5',
+  '/favicon-96x96.png?v=5',
+  '/favicon-48x48.png?v=5'
 ];
 
 // IndexedDB Helper for PWA Web Share Target

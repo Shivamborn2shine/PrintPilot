@@ -57,23 +57,31 @@
       const btn = document.getElementById('pa-push-order-btn');
       btn.textContent = 'Dispatching to C# Spooler...';
       try {
-        const res = await fetch('/api/bridge/push-kiosk-order', {
+        const upRes = await fetch('/api/uploads/sample', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ preset: 'first-successful-document' })
+        });
+        const upData = await upRes.json();
+        const res = await fetch('/api/customer/kiosk-order', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             customer_name: 'PrintAway Kiosk Customer',
-            total_pages: 4,
+            customer_mobile: '9876543210',
+            total_pages: upData.pageCount || 1,
             copies: 1,
             color_mode: 'bw',
-            sides: 'double',
+            sides: 'single',
             paper_size: 'A4',
-            payment_mode: 'online',
-            total_amount: '6.00',
-            file_name: 'PrintAway_AutoPrint_4p.pdf'
+            payment_method: 'counter_direct',
+            uploaded_file_token: upData.fileToken,
+            file_name: upData.displayName || 'PrintAway_AutoPrint.pdf',
+            client_request_id: 'bar_test_' + Date.now()
           })
         });
         const data = await res.json();
-        btn.textContent = '✅ Auto-Printing Token #' + data.token_number + '!';
+        btn.textContent = data.token_number ? ('✅ Auto-Printing Token #' + data.token_number + '!') : '❌ Error';
         setTimeout(() => { btn.textContent = '⚡ Instant Auto-Print Test Order'; }, 3500);
       } catch (e) {
         btn.textContent = '❌ Error';
@@ -84,9 +92,10 @@
 </script>
 
   <meta charset="UTF-8" />
-  <link rel="icon" type="image/png" sizes="48x48" href="/favicon-48x48.png" />
-  <link rel="icon" type="image/png" sizes="96x96" href="/favicon-96x96.png" />
-  <link rel="icon" type="image/svg+xml" href="/vite.svg" />
+  <link rel="icon" type="image/svg+xml" href="/assets/favicon.svg?v=5" />
+  <link rel="icon" type="image/png" sizes="48x48" href="/favicon-48x48.png?v=5" />
+  <link rel="icon" type="image/png" sizes="96x96" href="/favicon-96x96.png?v=5" />
+  <link rel="shortcut icon" href="/favicon.ico?v=5" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=5.0" />
   <title>PrintAway — Smart Print ATM & Self-Service Xerox Kiosk</title>
   <meta name="description" content="Autonomous Print Machine (APM) - instant Xerox and document printing with live tracking by PrintAway." />
@@ -112,8 +121,8 @@
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="default" />
   <meta name="apple-mobile-web-app-title" content="PrintAway APM" />
-  <link rel="apple-touch-icon" href="/apple-touch-icon.png?v=3" />
-  <script src="/assets/pa-chunked-upload.js?v=1"></script>
+  <link rel="apple-touch-icon" href="/apple-touch-icon.png?v=5" />
+  <script src="/assets/pa-chunked-upload.js?v=2"></script>
   <script type="module" crossorigin src="/assets/index-BBz-7vk5.js"></script>
   <link rel="stylesheet" crossorigin href="/assets/index-CgBIZZ3Z.css">
 </head>

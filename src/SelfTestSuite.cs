@@ -666,15 +666,23 @@ namespace PrintAway
                             "{\"errors\":[{\"code\":10000,\"message\":\"Tunnelstore request failed\"}]}", out parsedSec) && parsedSec == 0,
                             "Tunnelstore code 10000 payload must detect 429 with retryAfter=0");
 
-                        // Simulate 429 rate-limit -> COOLDOWN & Start() bypass guard
+                        // Simulate 429 rate-limit: 1st hit switches Quick Tunnel immediately direct -> PrintAway relay;
+                        // 2nd hit (after relay was also tried) enters COOLDOWN and blocks Start() bypass
                         sup.InjectStateForSelfTest(PrintAway.Tunnel.TunnelState.CONNECTING, null, 5555);
+                        sup.SimulateRateLimitForSelfTest("ERR failed to request quick Tunnel: status 429 Too Many Requests");
+                        var sRelayFallback = sup.GetStatusSnapshot();
+                        Assert(sRelayFallback.State == PrintAway.Tunnel.TunnelState.RECONNECTING &&
+                            sRelayFallback.ViaRelay &&
+                            sRelayFallback.DisplayStatus == "Cloudflare Offline — Reconnecting",
+                            "1st 429 on direct quick tunnel must fall back immediately to PrintAway relay, got State=" + sRelayFallback.State + ", ViaRelay=" + sRelayFallback.ViaRelay);
+
                         sup.SimulateRateLimitForSelfTest("ERR failed to request quick Tunnel: status 429 Too Many Requests; Retry-After: 180");
                         var sCool = sup.GetStatusSnapshot();
                         Assert(sCool.State == PrintAway.Tunnel.TunnelState.COOLDOWN &&
                             sCool.DisplayStatus == "Cloudflare Offline — Reconnecting" &&
                             sCool.NextRetryUtc.HasValue &&
                             (sCool.NextRetryUtc.Value - DateTime.UtcNow).TotalSeconds >= 120,
-                            "429 rate-limit must enter COOLDOWN and respect Retry-After");
+                            "2nd 429 rate-limit must enter COOLDOWN and respect Retry-After");
 
                         int coolGen = sCool.Generation;
                         sup.Start();
@@ -927,6 +935,398 @@ namespace PrintAway
                                 Convert.ToInt64(hitObj["order_id"], CultureInfo.InvariantCulture) == createdOrderId &&
                                 !string.IsNullOrEmpty(Convert.ToString(hitObj["kiosk_token"])),
                                 "Lookup after order creation must return state=found with matching order_id, got: " + hitJson);
+                        }
+                    }
+                });
+
+                runTest("T18: Unlimited multi-document kiosk order (3 files via chunked upload + direct multipart), per-file downloads, combined totals & multi-file worker dispatch", () =>
+                {
+                    int freePort;
+                    var tcp = new TcpListener(IPAddress.Loopback, 0);
+                    tcp.Start();
+                    freePort = ((IPEndPoint)tcp.LocalEndpoint).Port;
+                    tcp.Stop();
+
+                    var json = new JavaScriptSerializer();
+                    string webRoot = Path.Combine(tempRoot, "web_t18");
+                    Directory.CreateDirectory(webRoot);
+
+                    byte[] pdf1 = PdfAndPrinterEngine.GenerateSamplePdfBytes(1, "Multi Doc One");
+                    byte[] pdf2 = PdfAndPrinterEngine.GenerateSamplePdfBytes(2, "Multi Doc Two");
+                    byte[] pdf3 = PdfAndPrinterEngine.GenerateSamplePdfBytes(3, "Multi Doc Three");
+
+                    using (var srv = new PrintAwayHttpServer(freePort, repo, worker, webRoot))
+                    {
+                        srv.Start();
+                        string baseUrl = "http://127.0.0.1:" + freePort;
+
+                        // 1. Chunk-upload 3 distinct files and submit as a SINGLE kiosk order via uploaded_files
+                        var manifest = new List<Dictionary<string, object>>();
+                        byte[][] pdfs = new[] { pdf1, pdf2, pdf3 };
+                        string[] names = new[] { "first_1p.pdf", "second_2p.pdf", "third_3p.pdf" };
+                        int[] copiesArr = new[] { 1, 2, 1 };
+                        string[] colorsArr = new[] { "bw", "color", "bw" };
+                        string[] sidesArr = new[] { "single", "single", "both" };
+
+                        for (int i = 0; i < pdfs.Length; i++)
+                        {
+                            string uid = "pa_t18_f" + i + "_" + PrintAwayRepository.GenerateRandomToken(5);
+                            using (var wc = new WebClient())
+                            {
+                                wc.Headers["Content-Type"] = "application/octet-stream";
+                                wc.Headers["X-Upload-Id"] = uid;
+                                wc.Headers["X-Chunk-Index"] = "0";
+                                wc.Headers["X-Total-Chunks"] = "1";
+                                wc.UploadData(baseUrl + "/api/uploads/chunk", "POST", pdfs[i]);
+                            }
+                            using (var wc = new WebClient())
+                            {
+                                wc.Encoding = Encoding.UTF8;
+                                wc.Headers["Content-Type"] = "application/json";
+                                string cmpJson = wc.UploadString(baseUrl + "/api/uploads/complete", "POST",
+                                    json.Serialize(new Dictionary<string, object> { { "uploadId", uid }, { "fileName", names[i] }, { "totalChunks", 1 } }));
+                                var cmpObj = json.Deserialize<Dictionary<string, object>>(cmpJson);
+                                manifest.Add(new Dictionary<string, object>
+                                {
+                                    { "index", i },
+                                    { "fileToken", Convert.ToString(cmpObj["fileToken"]) },
+                                    { "fileName", names[i] },
+                                    { "copies", copiesArr[i] },
+                                    { "color_mode", colorsArr[i] },
+                                    { "sided", sidesArr[i] },
+                                    { "page_size", "A4" }
+                                });
+                            }
+                        }
+
+                        long multiOrderId;
+                        using (var wc = new WebClient())
+                        {
+                            wc.Encoding = Encoding.UTF8;
+                            wc.Headers["Content-Type"] = "application/json";
+                            string reqPayload = json.Serialize(new Dictionary<string, object>
+                            {
+                                { "customer_name", "Multi Doc Customer" },
+                                { "customer_mobile", "9876543210" },
+                                { "payment_method", "pay_at_counter" },
+                                { "client_request_id", "multi-t18-" + PrintAwayRepository.GenerateRandomToken(5) },
+                                { "uploaded_files", manifest }
+                            });
+                            string ordResp = wc.UploadString(baseUrl + "/api/customer/kiosk-order", "POST", reqPayload);
+                            var ordObj = json.Deserialize<Dictionary<string, object>>(ordResp);
+                            Assert(Convert.ToString(ordObj["status"]) == "success", "Multi-file chunked order failed: " + ordResp);
+                            multiOrderId = Convert.ToInt64(ordObj["order_id"], CultureInfo.InvariantCulture);
+                            // Total impressions = 1*1 + 2*2 + 3*1 = 8
+                            Assert(Convert.ToInt32(ordObj["total_impressions"], CultureInfo.InvariantCulture) == 8,
+                                "Expected combined total_impressions=8, got " + ordObj["total_impressions"]);
+                        }
+
+                        // 2. Verify Desktop Cockpit order detail lists all 3 files with distinct downloadable /files/{oid}/f{ofId}/... URLs
+                        using (var wc = new WebClient())
+                        {
+                            string detailJson = wc.DownloadString(baseUrl + "/api/vendor/orders/" + multiOrderId);
+                            var detail = json.Deserialize<Dictionary<string, object>>(detailJson);
+                            var items = detail["items"] as System.Collections.ArrayList;
+                            Assert(items != null && items.Count == 1, "Expected 1 order item");
+                            var item0 = items[0] as Dictionary<string, object>;
+                            var pj = item0["print_job"] as Dictionary<string, object>;
+                            var filesArr = pj["files"] as System.Collections.ArrayList;
+                            Assert(filesArr != null && filesArr.Count == 3, "Expected 3 files in print_job.files, got " + (filesArr == null ? 0 : filesArr.Count));
+
+                            for (int i = 0; i < 3; i++)
+                            {
+                                var fEntry = filesArr[i] as Dictionary<string, object>;
+                                string fUrl = Convert.ToString(fEntry["file_url"]);
+                                Assert(fUrl.StartsWith("/files/" + multiOrderId + "/f"), "Expected per-file URL, got: " + fUrl);
+                                byte[] downloaded = wc.DownloadData(baseUrl + fUrl);
+                                Assert(downloaded.Length == pdfs[i].Length, "Downloaded file #" + i + " length mismatch");
+                            }
+                        }
+
+                        // 3. Direct multi-file multipart/form-data POST (3 files in one HTTP request) must ALSO succeed
+                        string mpBoundary = "----MultiPartT18_" + PrintAwayRepository.GenerateRandomToken(5);
+                        byte[] mpBody;
+                        using (var ms = new MemoryStream())
+                        {
+                            Action<string, string> addField = (k, v) =>
+                            {
+                                byte[] fb = Encoding.UTF8.GetBytes("--" + mpBoundary + "\r\nContent-Disposition: form-data; name=\"" + k + "\"\r\n\r\n" + v + "\r\n");
+                                ms.Write(fb, 0, fb.Length);
+                            };
+                            addField("payment_method", "pay_at_counter");
+                            addField("customer_name", "Direct Multipart Multi");
+                            addField("customer_mobile", "9876543210");
+                            addField("client_request_id", "direct-mp-t18-" + PrintAwayRepository.GenerateRandomToken(5));
+                            for (int i = 0; i < 3; i++)
+                            {
+                                addField("files[" + i + "].number_of_copies", "1");
+                                addField("files[" + i + "].color_mode", "bw");
+                                addField("files[" + i + "].sided", "single");
+                                byte[] fh = Encoding.UTF8.GetBytes("--" + mpBoundary + "\r\nContent-Disposition: form-data; name=\"files[" + i + "].file\"; filename=\"" + names[i] + "\"\r\nContent-Type: application/pdf\r\n\r\n");
+                                byte[] crlf = Encoding.ASCII.GetBytes("\r\n");
+                                ms.Write(fh, 0, fh.Length);
+                                ms.Write(pdfs[i], 0, pdfs[i].Length);
+                                ms.Write(crlf, 0, crlf.Length);
+                            }
+                            byte[] endB = Encoding.ASCII.GetBytes("--" + mpBoundary + "--\r\n");
+                            ms.Write(endB, 0, endB.Length);
+                            mpBody = ms.ToArray();
+                        }
+                        using (var wc = new WebClient())
+                        {
+                            wc.Headers["Content-Type"] = "multipart/form-data; boundary=" + mpBoundary;
+                            byte[] mpRespBytes = wc.UploadData(baseUrl + "/api/customer/kiosk-order", "POST", mpBody);
+                            var mpOrdObj = json.Deserialize<Dictionary<string, object>>(Encoding.UTF8.GetString(mpRespBytes));
+                            Assert(Convert.ToString(mpOrdObj["status"]) == "success", "Direct multi-file multipart order failed");
+                            long mpOid = Convert.ToInt64(mpOrdObj["order_id"], CultureInfo.InvariantCulture);
+                            Assert(repo.GetOrderFiles(mpOid).Count == 3, "Expected 3 rows in order_files for direct multipart order");
+                        }
+
+                        // 4. Approve multiOrderId and run worker -> must dispatch all 3 files & complete job
+                        int appSt;
+                        string appErr;
+                        var appRes = repo.AdminApproveOrder(multiOrderId, adminSess, "Approve multi-file T18", out appSt, out appErr);
+                        Assert(appRes != null, "AdminApproveOrder failed: " + appErr);
+
+                        Dictionary<string, object> workCycle = null;
+                        for (int k = 0; k < 5; k++)
+                        {
+                            var cyc = worker.RunSingleCycle();
+                            if (cyc != null && cyc.ContainsKey("orderId") && Convert.ToInt64(cyc["orderId"], CultureInfo.InvariantCulture) == multiOrderId)
+                            {
+                                workCycle = cyc;
+                                break;
+                            }
+                        }
+                        Assert(workCycle != null && Convert.ToString(workCycle["state"]) == "submitted_to_spooler" &&
+                            Convert.ToInt32(workCycle["fileCount"], CultureInfo.InvariantCulture) == 3,
+                            "Expected worker to dispatch all 3 files and mark submitted_to_spooler");
+                    }
+                });
+
+                runTest("T19: Complete Customer Kiosk -> Station -> Desktop Cockpit -> Print -> Complete & Cancel flow (counter_direct, chunked convert-doc, tracking states, Force Complete & cancel)", () =>
+                {
+                    int freePort;
+                    var tcp = new TcpListener(IPAddress.Loopback, 0);
+                    tcp.Start();
+                    freePort = ((IPEndPoint)tcp.LocalEndpoint).Port;
+                    tcp.Stop();
+
+                    var json = new JavaScriptSerializer();
+                    string webRoot = Path.Combine(tempRoot, "web_t19");
+                    Directory.CreateDirectory(webRoot);
+
+                    byte[] docA = PdfAndPrinterEngine.GenerateSamplePdfBytes(2, "Kiosk Flow A");
+                    byte[] docB = PdfAndPrinterEngine.GenerateSamplePdfBytes(3, "Kiosk Flow B");
+
+                    using (var srv = new PrintAwayHttpServer(freePort, repo, worker, webRoot))
+                    {
+                        srv.Start();
+                        string baseUrl = "http://127.0.0.1:" + freePort;
+
+                        // 1. Kiosk pricing config: allow_counter_payment=true, allow_online_payment=false, pg_enabled=false
+                        using (var wc = new WebClient())
+                        {
+                            string pricingRaw = wc.DownloadString(baseUrl + "/api/customer/kiosk-pricing/selftest-shop/");
+                            var pricingObj = json.Deserialize<Dictionary<string, object>>(pricingRaw);
+                            var storeObj = pricingObj["store"] as Dictionary<string, object>;
+                            Assert(Convert.ToBoolean(storeObj["allow_counter_payment"]) == true &&
+                                Convert.ToBoolean(storeObj["allow_online_payment"]) == false &&
+                                Convert.ToBoolean(storeObj["pg_enabled"]) == false,
+                                "Kiosk pricing store flags must cleanly configure counter-only mode");
+                        }
+
+                        // 2. POST /api/customer/kiosk-convert-doc using Transfer-Encoding: chunked (ContentLength64 == -1)
+                        string cvBoundary = "----ConvertChunkedT19_" + PrintAwayRepository.GenerateRandomToken(5);
+                        var cvReq = (HttpWebRequest)WebRequest.Create(baseUrl + "/api/customer/kiosk-convert-doc");
+                        cvReq.Method = "POST";
+                        cvReq.SendChunked = true;
+                        cvReq.ContentType = "multipart/form-data; boundary=" + cvBoundary;
+                        using (var reqStream = cvReq.GetRequestStream())
+                        {
+                            byte[] chHead = Encoding.UTF8.GetBytes("--" + cvBoundary + "\r\nContent-Disposition: form-data; name=\"file\"; filename=\"preview_chunked.pdf\"\r\nContent-Type: application/pdf\r\n\r\n");
+                            byte[] chTail = Encoding.ASCII.GetBytes("\r\n--" + cvBoundary + "--\r\n");
+                            reqStream.Write(chHead, 0, chHead.Length);
+                            reqStream.Write(docA, 0, docA.Length);
+                            reqStream.Write(chTail, 0, chTail.Length);
+                        }
+                        using (var cvResp = (HttpWebResponse)cvReq.GetResponse())
+                        {
+                            Assert(cvResp.StatusCode == HttpStatusCode.OK && cvResp.Headers["X-Page-Count"] == "2",
+                                "Chunked kiosk-convert-doc must succeed with X-Page-Count=2");
+                        }
+
+                        // 3. Submit 2-file order with payment_method="counter_direct" (exact value sent by kiosk UI)
+                        long ordId1;
+                        using (var wc = new WebClient())
+                        {
+                            string ordBoundary = "----CounterDirectT19_" + PrintAwayRepository.GenerateRandomToken(5);
+                            byte[] ordMpBody;
+                            using (var ms = new MemoryStream())
+                            {
+                                Action<string, string> addField = (k, v) =>
+                                {
+                                    byte[] fb = Encoding.UTF8.GetBytes("--" + ordBoundary + "\r\nContent-Disposition: form-data; name=\"" + k + "\"\r\n\r\n" + v + "\r\n");
+                                    ms.Write(fb, 0, fb.Length);
+                                };
+                                addField("payment_method", "counter_direct");
+                                addField("customer_name", "Counter Direct User");
+                                addField("customer_mobile", "9876543210");
+                                addField("client_request_id", "cd-t19-" + PrintAwayRepository.GenerateRandomToken(5));
+                                addField("files[0].number_of_copies", "1");
+                                addField("files[1].number_of_copies", "1");
+                                byte[] h0 = Encoding.UTF8.GetBytes("--" + ordBoundary + "\r\nContent-Disposition: form-data; name=\"files[0].file\"; filename=\"docA.pdf\"\r\nContent-Type: application/pdf\r\n\r\n");
+                                byte[] h1 = Encoding.UTF8.GetBytes("--" + ordBoundary + "\r\nContent-Disposition: form-data; name=\"files[1].file\"; filename=\"docB.pdf\"\r\nContent-Type: application/pdf\r\n\r\n");
+                                byte[] crlf = Encoding.ASCII.GetBytes("\r\n");
+                                ms.Write(h0, 0, h0.Length); ms.Write(docA, 0, docA.Length); ms.Write(crlf, 0, crlf.Length);
+                                ms.Write(h1, 0, h1.Length); ms.Write(docB, 0, docB.Length); ms.Write(crlf, 0, crlf.Length);
+                                byte[] endB = Encoding.ASCII.GetBytes("--" + ordBoundary + "--\r\n");
+                                ms.Write(endB, 0, endB.Length);
+                                ordMpBody = ms.ToArray();
+                            }
+                            wc.Headers["Content-Type"] = "multipart/form-data; boundary=" + ordBoundary;
+                            string ordRaw = Encoding.UTF8.GetString(wc.UploadData(baseUrl + "/api/customer/kiosk-order", "POST", ordMpBody));
+                            var ordObj = json.Deserialize<Dictionary<string, object>>(ordRaw);
+                            Assert(Convert.ToString(ordObj["status"]) == "success", "counter_direct order must succeed");
+                            ordId1 = Convert.ToInt64(ordObj["order_id"], CultureInfo.InvariantCulture);
+                        }
+
+                        // 4. Tracking state immediately after submit: pending_at_counter, is_paid=false, percent=0
+                        using (var wc = new WebClient())
+                        {
+                            var st0 = json.Deserialize<Dictionary<string, object>>(wc.DownloadString(baseUrl + "/api/customer/kiosk-order/" + ordId1));
+                            var tel0 = st0["telemetry"] as Dictionary<string, object>;
+                            Assert(Convert.ToString(st0["order_status"]) == "pending_at_counter" &&
+                                Convert.ToBoolean(st0["is_paid"]) == false &&
+                                Convert.ToInt32(tel0["percent"], CultureInfo.InvariantCulture) == 0 &&
+                                Convert.ToInt32(tel0["total_files"], CultureInfo.InvariantCulture) == 2,
+                                "Initial tracking state mismatch: " + json.Serialize(st0));
+                        }
+
+                        // 5. Cockpit approve -> is_paid=true, order_status="printing"
+                        using (var wc = new WebClient())
+                        {
+                            wc.UploadString(baseUrl + "/api/vendor/orders/" + ordId1 + "/approve", "POST", "{}");
+                            var st1 = json.Deserialize<Dictionary<string, object>>(wc.DownloadString(baseUrl + "/api/customer/kiosk-order/" + ordId1));
+                            Assert(Convert.ToBoolean(st1["is_paid"]) == true && Convert.ToString(st1["order_status"]) == "printing",
+                                "Approved order must report is_paid=true and order_status=printing");
+                        }
+
+                        // 6. Cockpit Force Complete -> order_status="completed", telemetry.percent=100
+                        using (var wc = new WebClient())
+                        {
+                            wc.UploadString(baseUrl + "/api/vendor/orders/" + ordId1 + "/complete", "POST", "{}");
+                            var st2 = json.Deserialize<Dictionary<string, object>>(wc.DownloadString(baseUrl + "/api/customer/kiosk-order/" + ordId1));
+                            var tel2 = st2["telemetry"] as Dictionary<string, object>;
+                            Assert(Convert.ToString(st2["order_status"]) == "completed" &&
+                                Convert.ToInt32(tel2["percent"], CultureInfo.InvariantCulture) == 100,
+                                "Force-completed order must report order_status=completed and percent=100");
+                        }
+
+                        // 7. Create second order and cancel via Cockpit -> order_status="cancelled_by_vendor"
+                        long ordId2;
+                        using (var wc = new WebClient())
+                        {
+                            wc.Headers["Content-Type"] = "application/json";
+                            string up2ErrCode, up2ErrMsg;
+                            var up2 = repo.SaveValidatedPdf("cancel_me.pdf", docA, out up2ErrCode, out up2ErrMsg);
+                            string o2Raw = wc.UploadString(baseUrl + "/api/customer/kiosk-order", "POST", json.Serialize(new Dictionary<string, object>
+                            {
+                                { "payment_method", "counter_direct" },
+                                { "uploaded_file_token", up2["fileToken"] },
+                                { "client_request_id", "cancel-t19-" + PrintAwayRepository.GenerateRandomToken(5) }
+                            }));
+                            ordId2 = Convert.ToInt64(json.Deserialize<Dictionary<string, object>>(o2Raw)["order_id"], CultureInfo.InvariantCulture);
+                            wc.UploadString(baseUrl + "/api/vendor/orders/" + ordId2 + "/cancel-by-vendor", "POST", "{}");
+                            var stCancel = json.Deserialize<Dictionary<string, object>>(wc.DownloadString(baseUrl + "/api/customer/kiosk-order/" + ordId2));
+                            Assert(Convert.ToString(stCancel["order_status"]) == "cancelled_by_vendor",
+                                "Cancelled order must report order_status=cancelled_by_vendor");
+                        }
+
+                        // 8. Auxiliary cockpit + customer routes return 200 JSON
+                        using (var wc = new WebClient())
+                        {
+                            var caps = json.Deserialize<Dictionary<string, object>>(wc.DownloadString(baseUrl + "/api/vendor/kiosk-hardware-capabilities"));
+                            Assert(Convert.ToBoolean(caps["ok"]) == true, "Hardware capabilities route must succeed");
+                            var dmode = json.Deserialize<Dictionary<string, object>>(wc.DownloadString(baseUrl + "/api/vendor/deliverymode"));
+                            Assert(Convert.ToString(dmode["delivery_mode"]) == "on_shop_order", "Delivery mode route must succeed");
+                            var inv = json.Deserialize<Dictionary<string, object>>(wc.DownloadString(baseUrl + "/api/customer/order-invoice/" + ordId1));
+                            Assert(Convert.ToString(inv["status"]) == "success", "Order invoice route must succeed");
+                        }
+                    }
+                });
+
+                runTest("T20: Custom shop profile image upload, serving, kiosk-pricing exposure & removal", () =>
+                {
+                    string badErr;
+                    Assert(repo.SaveShopProfileImage("bad.png", Encoding.ASCII.GetBytes("not an image"), out badErr) == null,
+                        "Non-image bytes must be rejected");
+
+                    // 1x1 valid PNG
+                    byte[] validPng = Convert.FromBase64String(
+                        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=");
+
+                    int freePort;
+                    var tcp = new TcpListener(IPAddress.Loopback, 0);
+                    tcp.Start();
+                    freePort = ((IPEndPoint)tcp.LocalEndpoint).Port;
+                    tcp.Stop();
+
+                    var json = new JavaScriptSerializer();
+                    string webRoot = Path.Combine(tempRoot, "web_t20");
+                    Directory.CreateDirectory(webRoot);
+
+                    using (var srv = new PrintAwayHttpServer(freePort, repo, worker, webRoot))
+                    {
+                        srv.Start();
+                        string baseUrl = "http://127.0.0.1:" + freePort;
+
+                        // Upload custom profile_image via PATCH /api/vendor/company-profile/me/ (same call as Desktop Cockpit Settings)
+                        string bnd = "----ProfileImgT20_" + PrintAwayRepository.GenerateRandomToken(5);
+                        byte[] mpUpload;
+                        using (var ms = new MemoryStream())
+                        {
+                            byte[] head = Encoding.UTF8.GetBytes("--" + bnd + "\r\nContent-Disposition: form-data; name=\"profile_image\"; filename=\"shop_logo.png\"\r\nContent-Type: image/png\r\n\r\n");
+                            byte[] tail = Encoding.ASCII.GetBytes("\r\n--" + bnd + "--\r\n");
+                            ms.Write(head, 0, head.Length);
+                            ms.Write(validPng, 0, validPng.Length);
+                            ms.Write(tail, 0, tail.Length);
+                            mpUpload = ms.ToArray();
+                        }
+                        using (var wc = new WebClient())
+                        {
+                            wc.Headers["Content-Type"] = "multipart/form-data; boundary=" + bnd;
+                            byte[] resp = wc.UploadData(baseUrl + "/api/vendor/company-profile/me/", "PATCH", mpUpload);
+                            var profObj = json.Deserialize<Dictionary<string, object>>(Encoding.UTF8.GetString(resp));
+                            string profUrl = Convert.ToString(profObj["profile_image"]);
+                            Assert(!string.IsNullOrEmpty(profUrl) && profUrl.Contains("/api/shop/profile-image"),
+                                "Uploaded company profile must return profile_image URL, got: " + profUrl);
+                        }
+
+                        using (var wc = new WebClient())
+                        {
+                            // Kiosk pricing exposes custom profile_image
+                            string kpRaw = wc.DownloadString(baseUrl + "/api/customer/kiosk-pricing/selftest-shop/");
+                            var kpObj = json.Deserialize<Dictionary<string, object>>(kpRaw);
+                            var storeObj = kpObj["store"] as Dictionary<string, object>;
+                            string kpImg = Convert.ToString(storeObj["profile_image"]);
+                            Assert(!string.IsNullOrEmpty(kpImg), "kiosk-pricing store.profile_image must be populated after upload");
+
+                            // Served binary image matches uploaded PNG bytes
+                            byte[] servedBytes = wc.DownloadData(baseUrl + "/api/shop/profile-image");
+                            Assert(servedBytes.Length == validPng.Length, "Served profile image byte length mismatch");
+                        }
+
+                        // Remove via PATCH multipart empty field (exact Desktop Cockpit Remove button behavior)
+                        string remBnd = "----ProfileRemT20_" + PrintAwayRepository.GenerateRandomToken(5);
+                        byte[] remBody = Encoding.UTF8.GetBytes("--" + remBnd + "\r\nContent-Disposition: form-data; name=\"profile_image\"\r\n\r\n\r\n--" + remBnd + "--\r\n");
+                        using (var wc = new WebClient())
+                        {
+                            wc.Headers["Content-Type"] = "multipart/form-data; boundary=" + remBnd;
+                            byte[] resp = wc.UploadData(baseUrl + "/api/vendor/company-profile/me/", "PATCH", remBody);
+                            var profObj = json.Deserialize<Dictionary<string, object>>(Encoding.UTF8.GetString(resp));
+                            Assert(!profObj.ContainsKey("profile_image") || profObj["profile_image"] == null,
+                                "Removed company profile must clear profile_image");
                         }
                     }
                 });

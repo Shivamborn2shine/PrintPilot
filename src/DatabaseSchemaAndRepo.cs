@@ -476,8 +476,35 @@ CREATE TABLE IF NOT EXISTS audit_events (
             try { _db.ExecuteNonQuery("ALTER TABLE shops ADD COLUMN razorpay_key_id TEXT;"); } catch { }
             try { _db.ExecuteNonQuery("ALTER TABLE shops ADD COLUMN razorpay_key_secret TEXT;"); } catch { }
             try { _db.ExecuteNonQuery("ALTER TABLE shops ADD COLUMN razorpay_linked_account_id TEXT;"); } catch { }
+            try { _db.ExecuteNonQuery("ALTER TABLE shops ADD COLUMN profile_image_path TEXT;"); } catch { }
+            try { _db.ExecuteNonQuery("ALTER TABLE shops ADD COLUMN profile_image_updated_at TEXT;"); } catch { }
             try { _db.ExecuteNonQuery("ALTER TABLE orders ADD COLUMN client_request_id TEXT;"); } catch { }
             try { _db.ExecuteNonQuery("CREATE INDEX IF NOT EXISTS idx_orders_client_request_id ON orders(client_request_id);"); } catch { }
+            try
+            {
+                _db.ExecuteNonQuery(@"
+CREATE TABLE IF NOT EXISTS order_files (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    order_id INTEGER NOT NULL,
+    file_index INTEGER NOT NULL,
+    file_id INTEGER NOT NULL,
+    file_token TEXT NOT NULL,
+    original_filename TEXT NOT NULL,
+    page_count INTEGER NOT NULL,
+    copies INTEGER NOT NULL DEFAULT 1,
+    color_mode TEXT NOT NULL DEFAULT 'bw',
+    duplex_mode TEXT NOT NULL DEFAULT 'OneSided',
+    paper_size TEXT NOT NULL DEFAULT 'A4',
+    page_range_spec TEXT NOT NULL DEFAULT 'all',
+    printed_sides INTEGER NOT NULL DEFAULT 1,
+    physical_sheets INTEGER NOT NULL DEFAULT 1,
+    subtotal_inr REAL NOT NULL DEFAULT 0,
+    instructions TEXT,
+    created_at_utc TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_order_files_order_id ON order_files(order_id, file_index);");
+            }
+            catch { }
 
             string now = UtcNowIso();
             long shopCount = _db.ExecuteScalarLong("SELECT COUNT(*) FROM shops;");
@@ -2140,6 +2167,56 @@ CREATE TABLE IF NOT EXISTS audit_events (
             }
         }
 
+        // Desktop Cockpit Override: Force-Complete / Mark Printed even from awaiting-approval or queued state
+        public Dictionary<string, object> AdminForceCompleteOrder(long orderId, Dictionary<string, object> adminSession, out string errorMsg)
+        {
+            errorMsg = null;
+            string adminUser = adminSession != null && adminSession.ContainsKey("username")
+                ? Convert.ToString(adminSession["username"])
+                : "desktop-cockpit";
+            try
+            {
+                return _db.RunInTransaction(() =>
+                {
+                    var order = _db.QuerySingle("SELECT * FROM orders WHERE id = @id;", new Dictionary<string, object> { { "id", orderId } });
+                    if (order == null) throw new InvalidOperationException("Order not found.");
+
+                    string currentState = Convert.ToString(order["state"]);
+                    if (currentState == "cancelled" || currentState == "refunded" || currentState == "rejected_refund_pending")
+                        throw new InvalidOperationException("Cancelled or refunded orders cannot be marked complete.");
+
+                    string now = UtcNowIso();
+                    _db.ExecuteNonQuery(
+                        "UPDATE orders SET state = 'ready_for_pickup', payment_status = 'verified', updated_at_utc = @now WHERE id = @oid;",
+                        new Dictionary<string, object> { { "now", now }, { "oid", orderId } });
+
+                    _db.ExecuteNonQuery(
+                        "UPDATE payments SET status = 'verified', verified_at_utc = COALESCE(verified_at_utc, @now) WHERE order_id = @oid;",
+                        new Dictionary<string, object> { { "now", now }, { "oid", orderId } });
+
+                    _db.ExecuteNonQuery(
+                        "UPDATE print_jobs SET state = 'submitted_to_spooler', lease_token = NULL, updated_at_utc = @now WHERE order_id = @oid AND state NOT IN ('cancelled');",
+                        new Dictionary<string, object> { { "now", now }, { "oid", orderId } });
+
+                    LogAudit(orderId, "admin", adminUser, "ADMIN_FORCE_COMPLETED_ORDER", currentState, "ready_for_pickup",
+                        "Order marked ready/completed via Desktop Cockpit override.");
+
+                    return new Dictionary<string, object>
+                    {
+                        { "orderId", orderId },
+                        { "orderCode", order["order_code"] },
+                        { "state", "ready_for_pickup" },
+                        { "pickupCode", order["pickup_code"] }
+                    };
+                });
+            }
+            catch (Exception ex)
+            {
+                errorMsg = ex.Message;
+                return null;
+            }
+        }
+
         // Staff verifies customer's pickup code at counter and marks collected -> purges source PDF
         public Dictionary<string, object> AdminMarkOrderCollected(long orderId, string providedPickupCode, Dictionary<string, object> adminSession, out string errorMsg)
         {
@@ -2436,6 +2513,71 @@ CREATE TABLE IF NOT EXISTS audit_events (
                 return null;
             }
             return File.ReadAllBytes(fullPath);
+        }
+
+        public List<Dictionary<string, object>> GetJobFilesForWorker(long jobId, string leaseToken, out string errorMsg)
+        {
+            errorMsg = null;
+            var job = _db.QuerySingle(
+                @"SELECT j.*
+                  FROM print_jobs j
+                  WHERE j.id = @jid;",
+                new Dictionary<string, object> { { "jid", jobId } });
+
+            if (job == null)
+            {
+                errorMsg = "Job not found.";
+                return null;
+            }
+
+            string currentLease = Convert.ToString(job["lease_token"] ?? "");
+            string leaseExp = Convert.ToString(job["lease_expires_utc"] ?? "");
+            if (string.IsNullOrWhiteSpace(leaseToken) || !CryptographicEquals(currentLease, leaseToken))
+            {
+                errorMsg = "Invalid or expired lease token.";
+                return null;
+            }
+            if (string.CompareOrdinal(leaseExp, UtcNowIso()) < 0)
+            {
+                errorMsg = "Job lease has expired.";
+                return null;
+            }
+
+            long orderId = Convert.ToInt64(job["order_id"], CultureInfo.InvariantCulture);
+            var rows = GetOrderFiles(orderId);
+            if (rows == null || rows.Count == 0)
+            {
+                return null;
+            }
+
+            var resolved = new List<Dictionary<string, object>>();
+            foreach (var r in rows)
+            {
+                if (Convert.ToInt64(r["is_deleted"], CultureInfo.InvariantCulture) != 0)
+                {
+                    errorMsg = "Source PDF has been deleted.";
+                    return null;
+                }
+                string fullPath = Path.Combine(_vaultDirectory, Convert.ToString(r["storage_relative_path"]));
+                if (!File.Exists(fullPath))
+                {
+                    errorMsg = "Source PDF file missing on host disk.";
+                    return null;
+                }
+                resolved.Add(new Dictionary<string, object>
+                {
+                    { "orderFileId", Convert.ToInt64(r["id"], CultureInfo.InvariantCulture) },
+                    { "fileName", Convert.ToString(r["original_filename"] ?? "document.pdf") },
+                    { "pageCount", Convert.ToInt32(r["page_count"], CultureInfo.InvariantCulture) },
+                    { "copies", Convert.ToInt32(r["copies"], CultureInfo.InvariantCulture) },
+                    { "colorMode", Convert.ToString(r["color_mode"] ?? "bw") },
+                    { "duplexMode", Convert.ToString(r["duplex_mode"] ?? "OneSided") },
+                    { "paperSize", Convert.ToString(r["paper_size"] ?? "A4") },
+                    { "pageRange", Convert.ToString(r["page_range_spec"] ?? "all") },
+                    { "pdfBytes", File.ReadAllBytes(fullPath) }
+                });
+            }
+            return resolved;
         }
 
         public Dictionary<string, object> RecordWorkerJobEvent(
@@ -3573,6 +3715,274 @@ CREATE TABLE IF NOT EXISTS audit_events (
                 return null;
             }
             return File.ReadAllBytes(fullPath);
+        }
+
+        public Dictionary<string, object> GetActivePriceRule()
+        {
+            return _db.QuerySingle("SELECT * FROM price_rules WHERE shop_id = 1 AND is_active = 1 ORDER BY version DESC LIMIT 1;");
+        }
+
+        public void AttachOrderFilesAndUpdateTotals(
+            long orderId,
+            List<Dictionary<string, object>> fileEntries,
+            double totalAmountInr,
+            int totalPrintedSides,
+            int totalPhysicalSheets)
+        {
+            if (orderId <= 0 || fileEntries == null || fileEntries.Count == 0) return;
+            string now = UtcNowIso();
+            long totalPaise = (long)Math.Round(Math.Max(0.0, totalAmountInr) * 100.0, MidpointRounding.AwayFromZero);
+
+            _db.RunInTransaction(() =>
+            {
+                _db.ExecuteNonQuery("DELETE FROM order_files WHERE order_id = @oid;",
+                    new Dictionary<string, object> { { "oid", orderId } });
+
+                foreach (var entry in fileEntries)
+                {
+                    _db.ExecuteInsert(
+                        @"INSERT INTO order_files (
+                            order_id, file_index, file_id, file_token, original_filename,
+                            page_count, copies, color_mode, duplex_mode, paper_size,
+                            page_range_spec, printed_sides, physical_sheets, subtotal_inr,
+                            instructions, created_at_utc
+                          ) VALUES (
+                            @oid, @fidx, @fid, @ftok, @fname,
+                            @pcnt, @copies, @cmode, @dmode, @psize,
+                            @prange, @psides, @psheets, @sub,
+                            @instr, @now
+                          );",
+                        new Dictionary<string, object>
+                        {
+                            { "oid", orderId },
+                            { "fidx", Convert.ToInt32(entry["fileIndex"], CultureInfo.InvariantCulture) },
+                            { "fid", Convert.ToInt64(entry["fileId"], CultureInfo.InvariantCulture) },
+                            { "ftok", Convert.ToString(entry["fileToken"] ?? "") },
+                            { "fname", SanitizeDisplayFilename(Convert.ToString(entry["originalFilename"] ?? "document.pdf")) },
+                            { "pcnt", Convert.ToInt32(entry["pageCount"], CultureInfo.InvariantCulture) },
+                            { "copies", Convert.ToInt32(entry["copies"], CultureInfo.InvariantCulture) },
+                            { "cmode", Convert.ToString(entry["colorMode"] ?? "bw") },
+                            { "dmode", Convert.ToString(entry["duplexMode"] ?? "OneSided") },
+                            { "psize", Convert.ToString(entry["paperSize"] ?? "A4") },
+                            { "prange", Convert.ToString(entry["pageRange"] ?? "all") },
+                            { "psides", Convert.ToInt32(entry["printedSides"], CultureInfo.InvariantCulture) },
+                            { "psheets", Convert.ToInt32(entry["physicalSheets"], CultureInfo.InvariantCulture) },
+                            { "sub", Convert.ToDouble(entry["subtotalInr"], CultureInfo.InvariantCulture) },
+                            { "instr", SanitizeText(Convert.ToString(entry.ContainsKey("instructions") ? entry["instructions"] : ""), 500) },
+                            { "now", now }
+                        });
+                }
+
+                var ordRow = _db.QuerySingle("SELECT quote_id FROM orders WHERE id = @oid;",
+                    new Dictionary<string, object> { { "oid", orderId } });
+                if (ordRow != null && ordRow.ContainsKey("quote_id") && ordRow["quote_id"] != null)
+                {
+                    long qid = Convert.ToInt64(ordRow["quote_id"], CultureInfo.InvariantCulture);
+                    _db.ExecuteNonQuery(
+                        @"UPDATE quotes SET printed_sides = @sides, physical_sheets = @sheets, total_amount_inr = @inr, total_amount_paise = @paise WHERE id = @qid;",
+                        new Dictionary<string, object>
+                        {
+                            { "sides", Math.Max(1, totalPrintedSides) },
+                            { "sheets", Math.Max(1, totalPhysicalSheets) },
+                            { "inr", Math.Round(totalAmountInr, 2) },
+                            { "paise", totalPaise },
+                            { "qid", qid }
+                        });
+                }
+
+                _db.ExecuteNonQuery(
+                    @"UPDATE payments SET amount_paise = @paise WHERE order_id = @oid;",
+                    new Dictionary<string, object>
+                    {
+                        { "paise", totalPaise },
+                        { "oid", orderId }
+                    });
+            });
+        }
+
+        public List<Dictionary<string, object>> GetOrderFiles(long orderId)
+        {
+            if (orderId <= 0) return new List<Dictionary<string, object>>();
+            return _db.Query(
+                @"SELECT ofi.id, ofi.order_id, ofi.file_index, ofi.file_id, ofi.file_token,
+                         ofi.original_filename, ofi.page_count, ofi.copies, ofi.color_mode,
+                         ofi.duplex_mode, ofi.paper_size, ofi.page_range_spec, ofi.printed_sides,
+                         ofi.physical_sheets, ofi.subtotal_inr, ofi.instructions,
+                         f.storage_relative_path, f.is_deleted
+                  FROM order_files ofi
+                  JOIN files f ON f.id = ofi.file_id
+                  WHERE ofi.order_id = @oid
+                  ORDER BY ofi.file_index ASC, ofi.id ASC;",
+                new Dictionary<string, object> { { "oid", orderId } });
+        }
+
+        public byte[] GetOrderFilePdfBytesByOrderFileId(long orderId, long orderFileId, out string fileName, out string errorMsg)
+        {
+            fileName = "document.pdf";
+            errorMsg = null;
+            var row = _db.QuerySingle(
+                @"SELECT ofi.original_filename, f.storage_relative_path, f.is_deleted
+                  FROM order_files ofi
+                  JOIN files f ON f.id = ofi.file_id
+                  WHERE ofi.order_id = @oid AND ofi.id = @ofid
+                  LIMIT 1;",
+                new Dictionary<string, object> { { "oid", orderId }, { "ofid", orderFileId } });
+
+            if (row == null)
+            {
+                errorMsg = "Order file not found.";
+                return null;
+            }
+            if (Convert.ToInt64(row["is_deleted"], CultureInfo.InvariantCulture) != 0)
+            {
+                errorMsg = "Source PDF has already been purged after handover/expiry.";
+                return null;
+            }
+            fileName = Convert.ToString(row["original_filename"] ?? "document.pdf");
+            string fullPath = Path.Combine(_vaultDirectory, Convert.ToString(row["storage_relative_path"]));
+            if (!File.Exists(fullPath))
+            {
+                errorMsg = "Source PDF file is missing from host vault.";
+                return null;
+            }
+            return File.ReadAllBytes(fullPath);
+        }
+
+        private static string SniffBrandImageExt(byte[] bytes, out string contentType)
+        {
+            contentType = null;
+            if (bytes == null || bytes.Length < 12) return null;
+            if (bytes[0] == 0x89 && bytes[1] == 0x50 && bytes[2] == 0x4E && bytes[3] == 0x47)
+            {
+                contentType = "image/png";
+                return ".png";
+            }
+            if (bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF)
+            {
+                contentType = "image/jpeg";
+                return ".jpg";
+            }
+            if (bytes[0] == 0x52 && bytes[1] == 0x49 && bytes[2] == 0x46 && bytes[3] == 0x46 &&
+                bytes[8] == 0x57 && bytes[9] == 0x45 && bytes[10] == 0x42 && bytes[11] == 0x50)
+            {
+                contentType = "image/webp";
+                return ".webp";
+            }
+            return null;
+        }
+
+        public Dictionary<string, object> SaveShopProfileImage(string originalFilename, byte[] imageBytes, out string errorMsg)
+        {
+            errorMsg = null;
+            if (imageBytes == null || imageBytes.Length == 0)
+            {
+                errorMsg = "Image file is empty.";
+                return null;
+            }
+            if (imageBytes.Length > 5 * 1024 * 1024)
+            {
+                errorMsg = "Profile image must be 5 MB or smaller.";
+                return null;
+            }
+
+            string contentType;
+            string ext = SniffBrandImageExt(imageBytes, out contentType);
+            if (string.IsNullOrEmpty(ext))
+            {
+                errorMsg = "Only PNG, JPEG, and WEBP image files are supported.";
+                return null;
+            }
+
+            string brandDir = Path.Combine(_vaultDirectory, "_brand");
+            if (!Directory.Exists(brandDir))
+            {
+                Directory.CreateDirectory(brandDir);
+            }
+
+            try
+            {
+                foreach (string old in Directory.GetFiles(brandDir, "shop_profile.*"))
+                {
+                    try { File.Delete(old); } catch { }
+                }
+            }
+            catch { }
+
+            string targetName = "shop_profile" + ext;
+            string fullPath = Path.Combine(brandDir, targetName);
+            string tmpPath = fullPath + ".tmp." + Guid.NewGuid().ToString("N").Substring(0, 8);
+            File.WriteAllBytes(tmpPath, imageBytes);
+            if (File.Exists(fullPath)) File.Delete(fullPath);
+            File.Move(tmpPath, fullPath);
+
+            string relPath = Path.Combine("_brand", targetName);
+            string ver = DateTime.UtcNow.Ticks.ToString(CultureInfo.InvariantCulture);
+            _db.ExecuteNonQuery(
+                "UPDATE shops SET profile_image_path = @p, profile_image_updated_at = @v WHERE id = 1;",
+                new Dictionary<string, object> { { "p", relPath }, { "v", ver } });
+
+            return new Dictionary<string, object>
+            {
+                { "hasProfileImage", true },
+                { "version", ver },
+                { "relativePath", relPath },
+                { "contentType", contentType }
+            };
+        }
+
+        public void ClearShopProfileImage()
+        {
+            try
+            {
+                string brandDir = Path.Combine(_vaultDirectory, "_brand");
+                if (Directory.Exists(brandDir))
+                {
+                    foreach (string old in Directory.GetFiles(brandDir, "shop_profile.*"))
+                    {
+                        try { File.Delete(old); } catch { }
+                    }
+                }
+            }
+            catch { }
+
+            _db.ExecuteNonQuery("UPDATE shops SET profile_image_path = NULL, profile_image_updated_at = NULL WHERE id = 1;");
+        }
+
+        public byte[] GetShopProfileImageBytes(out string contentType, out string version)
+        {
+            contentType = "image/png";
+            version = null;
+            var row = _db.QuerySingle("SELECT profile_image_path, profile_image_updated_at FROM shops WHERE id = 1 LIMIT 1;");
+            if (row == null || !row.ContainsKey("profile_image_path") || row["profile_image_path"] == null)
+                return null;
+
+            string rel = Convert.ToString(row["profile_image_path"]);
+            if (string.IsNullOrWhiteSpace(rel)) return null;
+            string fullPath = Path.Combine(_vaultDirectory, rel);
+            if (!File.Exists(fullPath)) return null;
+
+            byte[] bytes = File.ReadAllBytes(fullPath);
+            string sniffMime;
+            SniffBrandImageExt(bytes, out sniffMime);
+            contentType = !string.IsNullOrEmpty(sniffMime) ? sniffMime : "image/png";
+            version = row.ContainsKey("profile_image_updated_at") && row["profile_image_updated_at"] != null
+                ? Convert.ToString(row["profile_image_updated_at"])
+                : null;
+            return bytes;
+        }
+
+        public string GetShopProfileImageVersion()
+        {
+            var row = _db.QuerySingle("SELECT profile_image_path, profile_image_updated_at FROM shops WHERE id = 1 LIMIT 1;");
+            if (row == null || !row.ContainsKey("profile_image_path") || row["profile_image_path"] == null)
+                return null;
+            string rel = Convert.ToString(row["profile_image_path"]);
+            if (string.IsNullOrWhiteSpace(rel)) return null;
+            if (!File.Exists(Path.Combine(_vaultDirectory, rel))) return null;
+            string ver = row.ContainsKey("profile_image_updated_at") && row["profile_image_updated_at"] != null
+                ? Convert.ToString(row["profile_image_updated_at"])
+                : "";
+            return string.IsNullOrWhiteSpace(ver) ? "1" : ver.Trim();
         }
     }
 }

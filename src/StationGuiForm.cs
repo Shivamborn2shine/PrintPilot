@@ -1075,14 +1075,21 @@ namespace PrintAway.Gui
             }
             if (snap.State == TunnelState.COOLDOWN && snap.NextRetryUtc.HasValue)
             {
-                _lblTunnelUrl.Text = "⏳ " + snap.DisplayStatus + " (retry @ " + snap.NextRetryUtc.Value.ToLocalTime().ToString("HH:mm:ss") + ")";
+                _lblTunnelUrl.Text = "⏳ Cloudflare Rate-Limited — Cooldown (retry @ " + snap.NextRetryUtc.Value.ToLocalTime().ToString("HH:mm:ss") + ")";
                 _lblTunnelUrl.ForeColor = Color.FromArgb(220, 38, 38);
+                return;
+            }
+            if (snap.State == TunnelState.RECONNECTING && snap.ViaRelay && !snap.NextRetryUtc.HasValue)
+            {
+                _lblTunnelUrl.Text = "⏳ Connecting Cloudflare (via Relay)...";
+                _lblTunnelUrl.ForeColor = Color.FromArgb(180, 83, 9);
                 return;
             }
             if (snap.State == TunnelState.OFFLINE || snap.State == TunnelState.RECONNECTING)
             {
+                string viaTag = snap.ViaRelay ? " via Relay" : "";
                 string retryHint = snap.NextRetryUtc.HasValue
-                    ? (" (retry #" + snap.RetryCount + " @ " + snap.NextRetryUtc.Value.ToLocalTime().ToString("HH:mm:ss") + ")")
+                    ? (" (retry #" + snap.RetryCount + viaTag + " @ " + snap.NextRetryUtc.Value.ToLocalTime().ToString("HH:mm:ss") + ")")
                     : "";
                 _lblTunnelUrl.Text = "⏳ " + snap.DisplayStatus + retryHint;
                 _lblTunnelUrl.ForeColor = snap.State == TunnelState.OFFLINE
@@ -1090,7 +1097,7 @@ namespace PrintAway.Gui
                     : Color.FromArgb(180, 83, 9);
                 return;
             }
-            _lblTunnelUrl.Text = "⏳ " + (snap.DisplayStatus ?? "Connecting Cloudflare...");
+            _lblTunnelUrl.Text = "⏳ " + (snap.DisplayStatus ?? "Connecting Cloudflare...") + (snap.ViaRelay ? " (via Relay)" : "");
             _lblTunnelUrl.ForeColor = Color.FromArgb(180, 83, 9);
         }
 
@@ -1459,7 +1466,7 @@ namespace PrintAway.Gui
             using (var dlg = new Form())
             {
                 dlg.Text = isFirstRun ? "Welcome to PrintAway! - First-Time Shop Setup Wizard" : "Shop Identity, Passwords & Printer Setup";
-                dlg.ClientSize = new Size(540, isFirstRun ? 610 : 590);
+                dlg.ClientSize = new Size(540, isFirstRun ? 672 : 652);
                 dlg.StartPosition = FormStartPosition.CenterParent;
                 dlg.FormBorderStyle = FormBorderStyle.FixedDialog;
                 dlg.MaximizeBox = false;
@@ -1516,6 +1523,116 @@ namespace PrintAway.Gui
                 dlg.Controls.Add(lblName);
                 dlg.Controls.Add(txtName);
                 dy += 52;
+
+                // 1b. Custom Shop Profile Logo
+                var lblLogo = new Label
+                {
+                    Text = "Custom Shop Profile Logo (shown in Customer Kiosk & Receipts):",
+                    Font = new Font("Segoe UI", 8.5f, FontStyle.Bold),
+                    Location = new Point(20, dy),
+                    Size = new Size(495, 18)
+                };
+                var picLogoPreview = new PictureBox
+                {
+                    Location = new Point(20, dy + 20),
+                    Size = new Size(40, 40),
+                    SizeMode = PictureBoxSizeMode.Zoom,
+                    BorderStyle = BorderStyle.FixedSingle,
+                    BackColor = Color.White
+                };
+                Action refreshLogoPreview = () =>
+                {
+                    try
+                    {
+                        string lmime, lver;
+                        byte[] lbytes = _repo.GetShopProfileImageBytes(out lmime, out lver);
+                        if (lbytes == null || lbytes.Length == 0)
+                        {
+                            string defLogo = Path.Combine(_repoRoot, "web", "assets", "logo.png");
+                            if (File.Exists(defLogo)) lbytes = File.ReadAllBytes(defLogo);
+                        }
+                        if (lbytes != null && lbytes.Length > 0)
+                        {
+                            using (var ms = new MemoryStream(lbytes))
+                            using (var tmpImg = Image.FromStream(ms))
+                            {
+                                var oldImg = picLogoPreview.Image;
+                                picLogoPreview.Image = new Bitmap(tmpImg);
+                                if (oldImg != null) oldImg.Dispose();
+                            }
+                        }
+                    }
+                    catch { }
+                };
+                refreshLogoPreview();
+
+                var lblLogoStatus = new Label
+                {
+                    Text = string.IsNullOrEmpty(_repo.GetShopProfileImageVersion())
+                        ? "Using default PrintAway logo"
+                        : "Custom shop logo active",
+                    Font = new Font("Segoe UI", 8.2f, FontStyle.Regular),
+                    ForeColor = Color.FromArgb(71, 85, 105),
+                    Location = new Point(70, dy + 31),
+                    Size = new Size(215, 20)
+                };
+                var btnUploadLogo = new Button
+                {
+                    Text = "Upload Logo...",
+                    Location = new Point(295, dy + 26),
+                    Size = new Size(120, 28),
+                    BackColor = Color.White,
+                    FlatStyle = FlatStyle.System,
+                    Cursor = Cursors.Hand
+                };
+                btnUploadLogo.Click += (s, e) =>
+                {
+                    using (var ofd = new OpenFileDialog())
+                    {
+                        ofd.Title = "Select Custom Shop Profile Logo";
+                        ofd.Filter = "Image Files (*.png;*.jpg;*.jpeg;*.webp)|*.png;*.jpg;*.jpeg;*.webp";
+                        if (ofd.ShowDialog(dlg) == DialogResult.OK)
+                        {
+                            try
+                            {
+                                byte[] imgData = File.ReadAllBytes(ofd.FileName);
+                                string upErr;
+                                if (_repo.SaveShopProfileImage(Path.GetFileName(ofd.FileName), imgData, out upErr) == null)
+                                {
+                                    MessageBox.Show(upErr ?? "Invalid image file.", "Logo Upload", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                                    return;
+                                }
+                                refreshLogoPreview();
+                                lblLogoStatus.Text = "Custom logo saved!";
+                            }
+                            catch (Exception ex)
+                            {
+                                MessageBox.Show("Could not read image: " + ex.Message, "Logo Upload", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                            }
+                        }
+                    }
+                };
+                var btnResetLogo = new Button
+                {
+                    Text = "Reset",
+                    Location = new Point(425, dy + 26),
+                    Size = new Size(90, 28),
+                    BackColor = Color.White,
+                    FlatStyle = FlatStyle.System,
+                    Cursor = Cursors.Hand
+                };
+                btnResetLogo.Click += (s, e) =>
+                {
+                    _repo.ClearShopProfileImage();
+                    refreshLogoPreview();
+                    lblLogoStatus.Text = "Reset to PrintAway logo";
+                };
+                dlg.Controls.Add(lblLogo);
+                dlg.Controls.Add(picLogoPreview);
+                dlg.Controls.Add(lblLogoStatus);
+                dlg.Controls.Add(btnUploadLogo);
+                dlg.Controls.Add(btnResetLogo);
+                dy += 68;
 
                 // 2. Shop Slug
                 var lblSlug = new Label
