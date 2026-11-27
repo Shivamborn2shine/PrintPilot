@@ -801,44 +801,48 @@ CREATE TABLE IF NOT EXISTS audit_events (
             }
 
             // Way 3: Automatic fallback conversion for raw image, text & Office/Word documents (.docx, .doc, .rtf, .odt, .html, TXT)
-            if (PdfAndPrinterEngine.IsImageBytes(pdfBytes) || PdfAndPrinterEngine.IsImageExtension(originalFilename))
+            // Check magic bytes first so genuine PDFs misnamed as .docx/.txt pass directly to PDF validation.
+            if (!PdfAndPrinterEngine.IsPdfBytes(pdfBytes))
             {
-                byte[] convertedPdf = PdfAndPrinterEngine.ConvertImageToA4Pdf(pdfBytes);
-                if (convertedPdf != null && convertedPdf.Length > 0)
+                if (PdfAndPrinterEngine.IsImageBytes(pdfBytes) || PdfAndPrinterEngine.IsImageExtension(originalFilename))
                 {
-                    pdfBytes = convertedPdf;
-                    if (!originalFilename.EndsWith(".pdf", StringComparison.OrdinalIgnoreCase))
+                    byte[] convertedPdf = PdfAndPrinterEngine.ConvertImageToA4Pdf(pdfBytes);
+                    if (convertedPdf != null && convertedPdf.Length > 0)
                     {
-                        originalFilename = Path.GetFileNameWithoutExtension(originalFilename) + "_A4.pdf";
+                        pdfBytes = convertedPdf;
+                        if (!originalFilename.EndsWith(".pdf", StringComparison.OrdinalIgnoreCase))
+                        {
+                            originalFilename = Path.GetFileNameWithoutExtension(originalFilename) + "_A4.pdf";
+                        }
                     }
                 }
-            }
-            else if (PdfAndPrinterEngine.IsOfficeDocExtension(originalFilename) ||
-                     PdfAndPrinterEngine.IsRtfBytes(pdfBytes) ||
-                     (PdfAndPrinterEngine.IsZipArchiveBytes(pdfBytes) && !originalFilename.EndsWith(".pdf", StringComparison.OrdinalIgnoreCase)))
-            {
-                string convErr;
-                byte[] convertedPdf = PdfAndPrinterEngine.ConvertDocumentToA4Pdf(originalFilename, pdfBytes, out convErr);
-                if (convertedPdf != null && convertedPdf.Length > 0)
+                else if (PdfAndPrinterEngine.IsOfficeDocExtension(originalFilename) ||
+                         PdfAndPrinterEngine.IsRtfBytes(pdfBytes) ||
+                         (PdfAndPrinterEngine.IsZipArchiveBytes(pdfBytes) && !originalFilename.EndsWith(".pdf", StringComparison.OrdinalIgnoreCase)))
                 {
-                    pdfBytes = convertedPdf;
-                    originalFilename = Path.GetFileNameWithoutExtension(originalFilename) + "_Doc.pdf";
+                    string convErr;
+                    byte[] convertedPdf = PdfAndPrinterEngine.ConvertDocumentToA4Pdf(originalFilename, pdfBytes, out convErr);
+                    if (convertedPdf != null && convertedPdf.Length > 0)
+                    {
+                        pdfBytes = convertedPdf;
+                        originalFilename = Path.GetFileNameWithoutExtension(originalFilename) + "_Doc.pdf";
+                    }
+                    else if (!string.IsNullOrEmpty(convErr))
+                    {
+                        errorCode = "DOC_CONVERSION_FAILED";
+                        errorMsg = convErr;
+                        LogAudit(null, "customer", "anonymous", "UPLOAD_REJECTED", "draft", "rejected", errorCode + ": " + errorMsg);
+                        return null;
+                    }
                 }
-                else if (!string.IsNullOrEmpty(convErr))
+                else if (PdfAndPrinterEngine.IsTextExtension(originalFilename))
                 {
-                    errorCode = "DOC_CONVERSION_FAILED";
-                    errorMsg = convErr;
-                    LogAudit(null, "customer", "anonymous", "UPLOAD_REJECTED", "draft", "rejected", errorCode + ": " + errorMsg);
-                    return null;
-                }
-            }
-            else if (PdfAndPrinterEngine.IsTextExtension(originalFilename))
-            {
-                byte[] convertedPdf = PdfAndPrinterEngine.ConvertTextToA4Pdf(pdfBytes);
-                if (convertedPdf != null && convertedPdf.Length > 0)
-                {
-                    pdfBytes = convertedPdf;
-                    originalFilename = Path.GetFileNameWithoutExtension(originalFilename) + "_Doc.pdf";
+                    byte[] convertedPdf = PdfAndPrinterEngine.ConvertTextToA4Pdf(pdfBytes);
+                    if (convertedPdf != null && convertedPdf.Length > 0)
+                    {
+                        pdfBytes = convertedPdf;
+                        originalFilename = Path.GetFileNameWithoutExtension(originalFilename) + "_Doc.pdf";
+                    }
                 }
             }
 
@@ -2908,8 +2912,7 @@ CREATE TABLE IF NOT EXISTS audit_events (
                         string content = File.ReadAllText(path).Trim();
                         if (!string.IsNullOrWhiteSpace(content))
                         {
-                            if (content.IndexOf("api.trycloudflare.com", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                                content.IndexOf("pkg.trycloudflare.com", StringComparison.OrdinalIgnoreCase) >= 0)
+                            if (!PrintAway.Tunnel.TunnelManager.IsValidPublicTunnelUrl(content))
                             {
                                 try { File.Delete(path); } catch { }
                                 _liveTunnelUrl = null;
@@ -2923,9 +2926,7 @@ CREATE TABLE IF NOT EXISTS audit_events (
                 }
             }
             catch { }
-            if (!string.IsNullOrEmpty(_liveTunnelUrl) &&
-                (_liveTunnelUrl.IndexOf("api.trycloudflare.com", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                 _liveTunnelUrl.IndexOf("pkg.trycloudflare.com", StringComparison.OrdinalIgnoreCase) >= 0))
+            if (!string.IsNullOrEmpty(_liveTunnelUrl) && !PrintAway.Tunnel.TunnelManager.IsValidPublicTunnelUrl(_liveTunnelUrl))
             {
                 _liveTunnelUrl = null;
             }
@@ -2934,11 +2935,10 @@ CREATE TABLE IF NOT EXISTS audit_events (
 
         public void SetLiveTunnelUrl(string url)
         {
-            string clean = string.IsNullOrWhiteSpace(url) ? "" : url.Trim();
-            if (clean.IndexOf("api.trycloudflare.com", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                clean.IndexOf("pkg.trycloudflare.com", StringComparison.OrdinalIgnoreCase) >= 0)
+            string clean = string.IsNullOrWhiteSpace(url) ? "" : url.Trim().TrimEnd('/');
+            if (clean.Length > 0 && !PrintAway.Tunnel.TunnelManager.IsValidPublicTunnelUrl(clean))
             {
-                return; // Reject internal Cloudflare management API URLs
+                return; // Reject non-Cloudflare / third-party or utility URLs
             }
             _liveTunnelUrl = clean;
             _lastTunnelFileReadUtc = DateTime.UtcNow;

@@ -1,4 +1,5 @@
 /admin       /admin.html       200
+/classic     /classic-index.html 200
 /superadmin  /superadmin.html  200
 /pricing     /pricing.html     200
 /local-station /index.html     200

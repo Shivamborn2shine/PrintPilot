@@ -1,4 +1,4 @@
-const CACHE_NAME = 'svindo-kiosk-shell-v9';
+const CACHE_NAME = 'printaway-kiosk-shell-v10';
 const STATIC_SHELL_ASSETS = [
   '/',
   '/index.html',
@@ -135,9 +135,11 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // Strictly skip all mutation requests, APIs, and real-time SSE streams
+  // Strictly skip all mutation requests, APIs, classic portal pages, and real-time SSE streams
   if (
     event.request.method !== 'GET' ||
+    url.pathname === '/classic' ||
+    url.pathname === '/classic-index.html' ||
     url.pathname.startsWith('/api/') ||
     url.pathname.startsWith('/customer/kiosk-') ||
     url.pathname.includes('/stream/') ||
@@ -176,11 +178,12 @@ self.addEventListener('fetch', (event) => {
 
   // Prefer the current HTML shell so changes to station lookup take effect on reload.
   if (event.request.mode === 'navigate') {
+    const canCacheRootShell = url.pathname === '/' || url.pathname === '/index.html';
     event.respondWith(
       caches.match('/index.html').then((cachedHtml) => {
         const networkFetch = fetch(event.request)
           .then((networkResponse) => {
-            if (networkResponse && networkResponse.status === 200) {
+            if (canCacheRootShell && networkResponse && networkResponse.status === 200) {
               const clone = networkResponse.clone();
               caches.open(CACHE_NAME).then((cache) => {
                 cache.put('/index.html', clone);

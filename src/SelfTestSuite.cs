@@ -524,16 +524,23 @@ namespace PrintAway
                     Assert(Convert.ToInt32(savedRtf["pageCount"]) >= 1, "RTF must convert into >= 1 PDF page");
                 });
 
-                // Test 12: Tunnel URL validation (no placeholder leak, valid Cloudflare/OpenSSH/Custom hosts)
-                runTest("T12: Tunnel URL sanitization & multi-provider validator rejects placeholders", () =>
+                // Test 12: Tunnel URL validation (strict Cloudflare-only validator + legacy mode normalization)
+                runTest("T12: Tunnel URL sanitization & Cloudflare-only validator rejects non-Cloudflare hosts", () =>
                 {
                     Assert(!PrintAway.Tunnel.TunnelManager.IsValidPublicTunnelUrl("https://api.trycloudflare.com"), "api.trycloudflare.com must be rejected");
                     Assert(!PrintAway.Tunnel.TunnelManager.IsValidPublicTunnelUrl("https://pkg.trycloudflare.com"), "pkg.trycloudflare.com must be rejected");
                     Assert(!PrintAway.Tunnel.TunnelManager.IsValidPublicTunnelUrl("http://insecure.trycloudflare.com"), "HTTP (non-HTTPS) must be rejected");
+                    Assert(!PrintAway.Tunnel.TunnelManager.IsValidPublicTunnelUrl("https://abc123.lhr.life"), "localhost.run .lhr.life must be rejected");
+                    Assert(!PrintAway.Tunnel.TunnelManager.IsValidPublicTunnelUrl("https://ec48a85ffbf6af.app.lhr.life"), "localhost.run app.lhr.life must be rejected");
+                    Assert(!PrintAway.Tunnel.TunnelManager.IsValidPublicTunnelUrl("https://xyz.pinggy.link"), "pinggy.link must be rejected");
+                    Assert(!PrintAway.Tunnel.TunnelManager.IsValidPublicTunnelUrl("https://foo.serveo.net"), "serveo.net must be rejected");
+                    Assert(!PrintAway.Tunnel.TunnelManager.IsValidPublicTunnelUrl("https://bar.ngrok-free.app"), "ngrok-free.app must be rejected");
                     Assert(PrintAway.Tunnel.TunnelManager.IsValidPublicTunnelUrl("https://bright-river-station.trycloudflare.com"), "Valid trycloudflare.com must be accepted");
-                    Assert(PrintAway.Tunnel.TunnelManager.IsValidPublicTunnelUrl("https://abc123.lhr.life"), "Valid localhost.run must be accepted");
-                    Assert(PrintAway.Tunnel.TunnelManager.IsValidPublicTunnelUrl("https://ec48a85ffbf6af.app.lhr.life"), "Valid multi-label localhost.run app.lhr.life must be accepted");
                     Assert(PrintAway.Tunnel.TunnelManager.IsValidPublicTunnelUrl("https://shop1.printaway.in"), "Custom HTTPS domain must be accepted");
+                    Assert(PrintAway.Tunnel.TunnelManager.NormalizeCloudflareMode("openssh") == "auto", "Legacy openssh mode must normalize to auto");
+                    Assert(PrintAway.Tunnel.TunnelManager.NormalizeCloudflareMode("pinggy") == "auto", "Legacy pinggy mode must normalize to auto");
+                    Assert(PrintAway.Tunnel.TunnelManager.NormalizeCloudflareMode("cloudflare") == "named", "cloudflare mode must normalize to named");
+                    Assert(PrintAway.Tunnel.TunnelManager.NormalizeCloudflareMode("quick") == "quick", "quick mode must remain quick");
                 });
 
                 // Test 13: 500-Page Limit Support & ScanDrop-Style Chunked Binary Upload + Admin File Preview
@@ -609,6 +616,164 @@ namespace PrintAway
                     Assert(parsed.Fields["uploadId"] == "up_multi_01", "Multipart field uploadId mismatch");
                     Assert(parsed.Fields["chunkIndex"] == "0", "Multipart field chunkIndex mismatch");
                     Assert(parsed.Fields["totalChunks"] == "1", "Multipart field totalChunks mismatch");
+                });
+
+                // Test 15: Cloudflare-only Tunnel Supervisor state machine (ScanDrop parity)
+                runTest("T15: Cloudflare-only Tunnel Supervisor state machine: stale probe rejection, DEGRADED recovery, 429 COOLDOWN, backoff & single-flight Start()", () =>
+                {
+                    using (var sup = new PrintAway.Tunnel.TunnelManager(tempRoot, 18080, "testshop", "Test Shop"))
+                    {
+                        string testCfUrl = "https://steady-test-tunnel.trycloudflare.com";
+                        sup.InjectStateForSelfTest(PrintAway.Tunnel.TunnelState.CONNECTED, testCfUrl, 4242);
+                        var s0 = sup.GetStatusSnapshot();
+
+                        bool staleGenApplied = sup.ApplyHealthCheckResult(s0.Generation - 1, testCfUrl, false, "stale gen error");
+                        bool staleUrlApplied = sup.ApplyHealthCheckResult(s0.Generation, "https://old-dead.trycloudflare.com", false, "stale url error");
+                        var sAfterStale = sup.GetStatusSnapshot();
+                        Assert(!staleGenApplied && !staleUrlApplied &&
+                            sAfterStale.State == PrintAway.Tunnel.TunnelState.CONNECTED &&
+                            sAfterStale.ProcessId == 4242 &&
+                            string.IsNullOrEmpty(sAfterStale.LastFailureReason),
+                            "Stale health-check event must not mutate active tunnel state");
+
+                        // 1st transient failure -> DEGRADED without killing PID; healthy probe -> CONNECTED
+                        sup.ApplyHealthCheckResult(s0.Generation, testCfUrl, false, "transient packet loss");
+                        var sDegraded = sup.GetStatusSnapshot();
+                        Assert(sDegraded.State == PrintAway.Tunnel.TunnelState.DEGRADED && sDegraded.ProcessId == 4242,
+                            "1st transient failure must move CONNECTED -> DEGRADED without killing PID");
+
+                        sup.ApplyHealthCheckResult(s0.Generation, testCfUrl, true, null);
+                        var sRecovered = sup.GetStatusSnapshot();
+                        Assert(sRecovered.State == PrintAway.Tunnel.TunnelState.CONNECTED &&
+                            sRecovered.ProcessId == 4242 &&
+                            string.IsNullOrEmpty(sRecovered.LastFailureReason),
+                            "Healthy probe must recover DEGRADED -> CONNECTED");
+
+                        // Rate-limit classification vs network timeout
+                        int parsedSec;
+                        Assert(!PrintAway.Tunnel.TunnelManager.IsCloudflareRateLimit(
+                            "failed to request quick Tunnel: Post \"https://api.trycloudflare.com/tunnel\": context deadline exceeded", out parsedSec),
+                            "Network timeout must NOT be misclassified as HTTP 429");
+                        Assert(PrintAway.Tunnel.TunnelManager.IsCloudflareRateLimit(
+                            "ERR failed to request quick Tunnel: status 429 Too Many Requests; Retry-After: 180", out parsedSec) && parsedSec == 180,
+                            "429 Too Many Requests with Retry-After: 180 must parse retryAfter=180");
+                        Assert(PrintAway.Tunnel.TunnelManager.IsCloudflareRateLimit(
+                            "{\"errors\":[{\"code\":10000,\"message\":\"Tunnelstore request failed\"}]}", out parsedSec) && parsedSec == 0,
+                            "Tunnelstore code 10000 payload must detect 429 with retryAfter=0");
+
+                        // Simulate 429 rate-limit -> COOLDOWN & Start() bypass guard
+                        sup.InjectStateForSelfTest(PrintAway.Tunnel.TunnelState.CONNECTING, null, 5555);
+                        sup.SimulateRateLimitForSelfTest("ERR failed to request quick Tunnel: status 429 Too Many Requests; Retry-After: 180");
+                        var sCool = sup.GetStatusSnapshot();
+                        Assert(sCool.State == PrintAway.Tunnel.TunnelState.COOLDOWN &&
+                            sCool.DisplayStatus == "Cloudflare Offline — Reconnecting" &&
+                            sCool.NextRetryUtc.HasValue &&
+                            (sCool.NextRetryUtc.Value - DateTime.UtcNow).TotalSeconds >= 120,
+                            "429 rate-limit must enter COOLDOWN and respect Retry-After");
+
+                        int coolGen = sCool.Generation;
+                        sup.Start();
+                        var sStillCool = sup.GetStatusSnapshot();
+                        Assert(sStillCool.State == PrintAway.Tunnel.TunnelState.COOLDOWN && sStillCool.Generation == coolGen,
+                            "Start() must NOT bypass active COOLDOWN");
+
+                        // Backoff with jitter bounds & 8-thread concurrent Start() single-flight guard
+                        int b1 = sup.ComputeBackoffWithJitterMs(1, 3000, 120000);
+                        int b3 = sup.ComputeBackoffWithJitterMs(3, 3000, 120000);
+                        int b6 = sup.ComputeBackoffWithJitterMs(6, 3000, 120000);
+                        Assert(b1 >= 2000 && b1 <= 4000 && b3 >= 9000 && b6 >= 70000 && b6 <= 155000,
+                            "Backoff with jitter out of expected range");
+
+                        sup.InjectStateForSelfTest(PrintAway.Tunnel.TunnelState.CONNECTED, testCfUrl, 7777);
+                        int lockedGen = sup.GetStatusSnapshot().Generation;
+                        var threads = new System.Threading.Thread[8];
+                        for (int ti = 0; ti < threads.Length; ti++)
+                        {
+                            threads[ti] = new System.Threading.Thread(() => sup.Start());
+                            threads[ti].Start();
+                        }
+                        for (int ti = 0; ti < threads.Length; ti++) threads[ti].Join();
+                        var sConcurrent = sup.GetStatusSnapshot();
+                        Assert(sConcurrent.Generation == lockedGen && sConcurrent.ProcessId == 7777,
+                            "Simultaneous Start() calls must not disturb already-connected tunnel");
+                    }
+                });
+
+                // Test 16: PDF /ObjStm page counting, reversed /Count order, misnamed PDF-as-DOCX pass-through & corrupted raw-PDF-in-DOCX rejection
+                runTest("T16: PDF /ObjStm page counting, reversed /Count order, misnamed PDF-as-DOCX pass-through & raw-PDF-in-DOCX rejection", () =>
+                {
+                    // 1. Minimal PDF with /Count 3 BEFORE /Type /Pages (and an extra /Type /Page token)
+                    string reversedPdfStr =
+                        "%PDF-1.4\n" +
+                        "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n" +
+                        "2 0 obj\n<< /Count 3 /Type /Pages /Kids [3 0 R 4 0 R 5 0 R] >>\nendobj\n" +
+                        "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] >>\nendobj\n" +
+                        "99 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] >>\nendobj\n" +
+                        "%%EOF\n";
+                    var valRev = PdfAndPrinterEngine.ValidatePdf(System.Text.Encoding.ASCII.GetBytes(reversedPdfStr));
+                    Assert(valRev.IsValid && valRev.PageCount == 3,
+                        "Reversed /Count before /Type /Pages must win cleanly (got valid=" + valRev.IsValid + ", pages=" + valRev.PageCount + ")");
+
+                    // 2. Minimal PDF 1.5 with zlib-compressed /ObjStm containing << /Type /Pages /Count 2 /Kids [] >> and zero uncompressed leaf /Type /Page
+                    byte[] innerObjStm = System.Text.Encoding.ASCII.GetBytes("2 0 << /Type /Pages /Count 2 /Kids [] >>\n");
+                    byte[] compressedObjStm;
+                    using (var cms = new System.IO.MemoryStream())
+                    {
+                        cms.WriteByte(0x78);
+                        cms.WriteByte(0x9C);
+                        using (var df = new System.IO.Compression.DeflateStream(cms, System.IO.Compression.CompressionMode.Compress, true))
+                        {
+                            df.Write(innerObjStm, 0, innerObjStm.Length);
+                        }
+                        compressedObjStm = cms.ToArray();
+                    }
+                    using (var pms = new System.IO.MemoryStream())
+                    {
+                        byte[] head = System.Text.Encoding.ASCII.GetBytes(
+                            "%PDF-1.5\n" +
+                            "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n" +
+                            "10 0 obj\n<< /Type /ObjStm /N 1 /First 4 /Filter /FlateDecode /Length " + compressedObjStm.Length + " >>\nstream\n");
+                        byte[] tail = System.Text.Encoding.ASCII.GetBytes("\nendstream\nendobj\n%%EOF\n");
+                        pms.Write(head, 0, head.Length);
+                        pms.Write(compressedObjStm, 0, compressedObjStm.Length);
+                        pms.Write(tail, 0, tail.Length);
+                        var valObjStm = PdfAndPrinterEngine.ValidatePdf(pms.ToArray());
+                        Assert(valObjStm.IsValid && valObjStm.PageCount == 2,
+                            "PDF 1.5 /ObjStm stream must be inflated and yield PageCount=2 (got valid=" + valObjStm.IsValid + ", pages=" + valObjStm.PageCount + ", err=" + valObjStm.ErrorMessage + ")");
+                    }
+
+                    // 3. Valid 2-page PDF passed with misnamed .docx filename
+                    byte[] validTwoPagePdf = PdfAndPrinterEngine.GenerateSamplePdfBytes(2, "Misnamed Resume PDF");
+                    string convErr;
+                    byte[] passThrough = PdfAndPrinterEngine.ConvertDocumentToA4Pdf("misnamed_resume.docx", validTwoPagePdf, out convErr);
+                    Assert(passThrough != null && passThrough.Length == validTwoPagePdf.Length,
+                        "ConvertDocumentToA4Pdf must pass genuine PDF bytes through unchanged: " + convErr);
+                    string errCode, errMsg;
+                    var savedMisnamed = repo.SaveValidatedPdf("misnamed_resume.docx", validTwoPagePdf, out errCode, out errMsg);
+                    Assert(savedMisnamed != null && Convert.ToInt32(savedMisnamed["pageCount"]) == 2,
+                        "SaveValidatedPdf must accept misnamed PDF-as-DOCX cleanly with PageCount=2: " + errMsg);
+
+                    // 4. Corrupted .docx whose word/document.xml holds raw PDF text lines
+                    byte[] rawPdfDocx;
+                    using (var zms = new System.IO.MemoryStream())
+                    {
+                        using (var z = new System.IO.Compression.ZipArchive(zms, System.IO.Compression.ZipArchiveMode.Create, true))
+                        {
+                            var ct = z.CreateEntry("[Content_Types].xml");
+                            using (var sw = new System.IO.StreamWriter(ct.Open()))
+                                sw.Write("<?xml version=\"1.0\"?><Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"xml\" ContentType=\"application/xml\"/></Types>");
+                            var docEntry = z.CreateEntry("word/document.xml");
+                            using (var sw = new System.IO.StreamWriter(docEntry.Open()))
+                                sw.Write("<?xml version=\"1.0\"?><w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"><w:body><w:p><w:r><w:t>%PDF-1.4</w:t></w:r></w:p><w:p><w:r><w:t>1 0 obj</w:t></w:r></w:p><w:p><w:r><w:t>endobj</w:t></w:r></w:p><w:p><w:r><w:t>%%EOF</w:t></w:r></w:p></w:body></w:document>");
+                        }
+                        rawPdfDocx = zms.ToArray();
+                    }
+                    string dumpErr;
+                    byte[] rejectedDump = PdfAndPrinterEngine.ConvertDocumentToA4Pdf("corrupt_dump.docx", rawPdfDocx, out dumpErr);
+                    Assert(rejectedDump == null && !string.IsNullOrEmpty(dumpErr) &&
+                        dumpErr.IndexOf("raw PDF source code", StringComparison.OrdinalIgnoreCase) >= 0 &&
+                        dumpErr.IndexOf("original .pdf", StringComparison.OrdinalIgnoreCase) >= 0,
+                        "Corrupted raw-PDF-in-DOCX must fail fast with clear error, got: " + dumpErr);
                 });
             }
 

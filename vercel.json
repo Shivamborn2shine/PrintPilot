@@ -7,6 +7,7 @@
   "trailingSlash": false,
   "rewrites": [
     { "source": "/admin", "destination": "/admin.html" },
+    { "source": "/classic", "destination": "/classic-index.html" },
     { "source": "/superadmin", "destination": "/superadmin.html" },
     { "source": "/pricing", "destination": "/pricing.html" },
     { "source": "/local-station", "destination": "/" },

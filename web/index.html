@@ -62,26 +62,54 @@
       return response.json();
     }
 
-    async function findStation(shop) {
-      const registry = new URL('https://zduoifzakiojfqbtxqqm.supabase.co/rest/v1/shops');
-      registry.searchParams.set('shop_id', 'eq.' + shop);
-      registry.searchParams.set('select', 'shop_id,live_tunnel_url');
-      const rows = await fetchJson(registry, {
-        apikey: 'sb_publishable_rhmUZZbKhXiJxrChcPTbsg_gFIH9FdO'
-      });
-      const registered = rows.find(row => row.shop_id === shop)?.live_tunnel_url;
-      if (!registered) throw new Error('No station address registered for this shop');
-
-      const station = new URL(registered);
+    function validateStationUrl(raw) {
+      const station = new URL(raw);
       if (station.protocol !== 'https:' || station.username || station.password ||
           station.port || station.pathname !== '/' || station.search || station.hash ||
           station.origin === page.origin ||
-          ['api.trycloudflare.com', 'pkg.trycloudflare.com'].includes(station.hostname)) {
+          ['api.trycloudflare.com', 'pkg.trycloudflare.com', 'update.trycloudflare.com', 'staging.trycloudflare.com'].includes(station.hostname)) {
         throw new Error('Invalid station address');
       }
-      const status = await fetchJson(station.origin + '/api/shop/status');
-      if (status.shopId !== shop) throw new Error('Station and shop do not match');
       return station.origin;
+    }
+
+    async function findStation(shop) {
+      let stationOrigin = '';
+      const explicitStation = page.searchParams.get('station');
+      if (explicitStation && explicitStation.trim()) {
+        try {
+          stationOrigin = validateStationUrl(explicitStation.trim());
+        } catch {}
+      }
+
+      if (!stationOrigin) {
+        const registry = new URL('https://zduoifzakiojfqbtxqqm.supabase.co/rest/v1/shops');
+        registry.searchParams.set('shop_id', 'eq.' + shop);
+        registry.searchParams.set('select', 'shop_id,live_tunnel_url');
+        const rows = await fetchJson(registry, {
+          apikey: 'sb_publishable_rhmUZZbKhXiJxrChcPTbsg_gFIH9FdO'
+        });
+        const registered = rows.find(row => row.shop_id === shop)?.live_tunnel_url;
+        if (!registered) throw new Error('No station address registered for this shop');
+        stationOrigin = validateStationUrl(registered);
+      }
+
+      const status = await fetchJson(stationOrigin + '/api/shop/status');
+      if (status.shopId !== shop) throw new Error('Station and shop do not match');
+
+      const pricingResp = await fetch(stationOrigin + '/api/customer/kiosk-pricing/' + encodeURIComponent(shop), {
+        cache: 'no-store',
+        credentials: 'omit',
+        redirect: 'error',
+        signal: AbortSignal.timeout(8000)
+      });
+      if (pricingResp.status === 404) {
+        return { origin: stationOrigin, supportsKioskApi: false };
+      }
+      if (!pricingResp.ok) {
+        throw new Error('Kiosk check returned HTTP ' + pricingResp.status);
+      }
+      return { origin: stationOrigin, supportsKioskApi: true };
     }
 
     async function startKiosk() {
@@ -94,7 +122,15 @@
         try {
           const shop = requestedShop.trim().toLowerCase();
           if (!/^[a-z0-9][a-z0-9_-]{1,62}$/.test(shop)) throw new Error('Invalid shop ID');
-          window.__PRINTAWAY_STATION_ORIGIN__ = await findStation(shop);
+          const resolved = await findStation(shop);
+          if (!resolved.supportsKioskApi) {
+            const classicUrl = new URL('/classic', window.location.origin);
+            classicUrl.searchParams.set('shop', shop);
+            classicUrl.searchParams.set('station', resolved.origin);
+            window.location.replace(classicUrl.toString());
+            return;
+          }
+          window.__PRINTAWAY_STATION_ORIGIN__ = resolved.origin;
           if ((!routeShop || routeShop.toLowerCase() !== shop) && !page.pathname.startsWith('/track/')) {
             const kiosk = new URL(window.location.href);
             kiosk.pathname = '/kiosk/' + encodeURIComponent(shop);

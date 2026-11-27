@@ -110,6 +110,7 @@ namespace PrintAway.Gui
             {
                 _tunnel.OnTunnelUrlCaptured += OnTunnelCaptured;
                 _tunnel.OnStatusMessage += OnTunnelStatusMessage;
+                _tunnel.OnStateChanged += OnTunnelStateChanged;
             }
 
             if (_supabaseSync != null)
@@ -371,6 +372,7 @@ namespace PrintAway.Gui
                             _tunnel.OnTunnelUrlCaptured += _repo.SetLiveTunnelUrl;
                             _tunnel.OnTunnelUrlCaptured += OnTunnelCaptured;
                             _tunnel.OnStatusMessage += OnTunnelStatusMessage;
+                            _tunnel.OnStateChanged += OnTunnelStateChanged;
                             _tunnel.Start();
                         }
                         catch { }
@@ -749,25 +751,23 @@ namespace PrintAway.Gui
                 _lblShopTitle.Text = string.Format(CultureInfo.InvariantCulture, "{0} (ID: {1})", shopName, shopId);
                 _lblCustomerLink.Text = "Customer QR: " + PrintAway.Config.StationConfig.CustomerLink(shopId);
 
-                string initialTunnel = (_tunnel != null && !string.IsNullOrEmpty(_tunnel.LiveTunnelUrl))
-                    ? _tunnel.LiveTunnelUrl
-                    : _repo.GetLiveTunnelUrl();
-
-                if (!string.IsNullOrEmpty(initialTunnel) &&
-                    initialTunnel.IndexOf("api.trycloudflare.com", StringComparison.OrdinalIgnoreCase) < 0 &&
-                    initialTunnel.IndexOf("pkg.trycloudflare.com", StringComparison.OrdinalIgnoreCase) < 0 &&
-                    _lblTunnelUrl != null)
+                if (_tunnel != null)
                 {
-                    string provider = (_tunnel != null && !string.IsNullOrEmpty(_tunnel.ActiveProviderName))
-                        ? _tunnel.ActiveProviderName
-                        : "Cloudflare Tunnel";
-                    _lblTunnelUrl.Text = "🟢 Live (" + provider + "): " + initialTunnel;
-                    _lblTunnelUrl.ForeColor = Color.FromArgb(21, 128, 61);
+                    ApplyTunnelSnapshotToLabel(_tunnel.GetStatusSnapshot());
                 }
-                else if (_lblTunnelUrl != null)
+                else
                 {
-                    _lblTunnelUrl.Text = "Tunnel: Initializing secure tunnel engine...";
-                    _lblTunnelUrl.ForeColor = Color.FromArgb(100, 116, 139);
+                    string initialTunnel = _repo.GetLiveTunnelUrl();
+                    if (TunnelManager.IsValidPublicTunnelUrl(initialTunnel) && _lblTunnelUrl != null)
+                    {
+                        _lblTunnelUrl.Text = "🟢 Live (Cloudflare Tunnel): " + initialTunnel;
+                        _lblTunnelUrl.ForeColor = Color.FromArgb(21, 128, 61);
+                    }
+                    else if (_lblTunnelUrl != null)
+                    {
+                        _lblTunnelUrl.Text = "Tunnel: Initializing Cloudflare supervisor...";
+                        _lblTunnelUrl.ForeColor = Color.FromArgb(100, 116, 139);
+                    }
                 }
 
                 UpdateIntakeButtonState(accepting);
@@ -837,21 +837,19 @@ namespace PrintAway.Gui
                     _lblMetricRevenue.Text = string.Format(CultureInfo.InvariantCulture, "₹{0:0.00}", rev);
                 }
 
-                // Keep tunnel status synced with external tunnel launcher (start-tunnel.ps1 / cloudflared)
-                string liveTunnel = (_tunnel != null && !string.IsNullOrEmpty(_tunnel.LiveTunnelUrl))
-                    ? _tunnel.LiveTunnelUrl
-                    : _repo.GetLiveTunnelUrl();
-
-                if (!string.IsNullOrEmpty(liveTunnel) &&
-                    liveTunnel.IndexOf("api.trycloudflare.com", StringComparison.OrdinalIgnoreCase) < 0 &&
-                    liveTunnel.IndexOf("pkg.trycloudflare.com", StringComparison.OrdinalIgnoreCase) < 0 &&
-                    _lblTunnelUrl != null)
+                // Keep tunnel status synced with TunnelManager snapshot or external tunnel URL
+                if (_tunnel != null)
                 {
-                    string provider = (_tunnel != null && !string.IsNullOrEmpty(_tunnel.ActiveProviderName))
-                        ? _tunnel.ActiveProviderName
-                        : "Cloudflare Tunnel";
-                    _lblTunnelUrl.Text = "🟢 Live (" + provider + "): " + liveTunnel;
-                    _lblTunnelUrl.ForeColor = Color.FromArgb(21, 128, 61);
+                    ApplyTunnelSnapshotToLabel(_tunnel.GetStatusSnapshot());
+                }
+                else
+                {
+                    string liveTunnel = _repo.GetLiveTunnelUrl();
+                    if (TunnelManager.IsValidPublicTunnelUrl(liveTunnel) && _lblTunnelUrl != null)
+                    {
+                        _lblTunnelUrl.Text = "🟢 Live (Cloudflare Tunnel): " + liveTunnel;
+                        _lblTunnelUrl.ForeColor = Color.FromArgb(21, 128, 61);
+                    }
                 }
 
                 if (_supabaseSync != null && _supabaseSync.CurrentQuota != null)
@@ -1048,11 +1046,59 @@ namespace PrintAway.Gui
             catch { }
         }
 
+        private void OnTunnelStateChanged(TunnelStatusSnapshot snap)
+        {
+            if (snap == null || this.IsDisposed || !this.IsHandleCreated) return;
+            try
+            {
+                if (this.InvokeRequired)
+                {
+                    this.BeginInvoke(new Action<TunnelStatusSnapshot>(OnTunnelStateChanged), snap);
+                    return;
+                }
+                ApplyTunnelSnapshotToLabel(snap);
+            }
+            catch { }
+        }
+
+        private void ApplyTunnelSnapshotToLabel(TunnelStatusSnapshot snap)
+        {
+            if (snap == null || _lblTunnelUrl == null) return;
+            if (snap.IsOnline && TunnelManager.IsValidPublicTunnelUrl(snap.PublicUrl))
+            {
+                string prefix = snap.State == TunnelState.DEGRADED ? "🟡 Degraded" : "🟢 Live";
+                _lblTunnelUrl.Text = prefix + " (" + (snap.ModeLabel ?? "Cloudflare") + "): " + snap.PublicUrl;
+                _lblTunnelUrl.ForeColor = snap.State == TunnelState.DEGRADED
+                    ? Color.FromArgb(180, 83, 9)
+                    : Color.FromArgb(21, 128, 61);
+                return;
+            }
+            if (snap.State == TunnelState.COOLDOWN && snap.NextRetryUtc.HasValue)
+            {
+                _lblTunnelUrl.Text = "⏳ " + snap.DisplayStatus + " (retry @ " + snap.NextRetryUtc.Value.ToLocalTime().ToString("HH:mm:ss") + ")";
+                _lblTunnelUrl.ForeColor = Color.FromArgb(220, 38, 38);
+                return;
+            }
+            if (snap.State == TunnelState.OFFLINE || snap.State == TunnelState.RECONNECTING)
+            {
+                string retryHint = snap.NextRetryUtc.HasValue
+                    ? (" (retry #" + snap.RetryCount + " @ " + snap.NextRetryUtc.Value.ToLocalTime().ToString("HH:mm:ss") + ")")
+                    : "";
+                _lblTunnelUrl.Text = "⏳ " + snap.DisplayStatus + retryHint;
+                _lblTunnelUrl.ForeColor = snap.State == TunnelState.OFFLINE
+                    ? Color.FromArgb(220, 38, 38)
+                    : Color.FromArgb(180, 83, 9);
+                return;
+            }
+            _lblTunnelUrl.Text = "⏳ " + (snap.DisplayStatus ?? "Connecting Cloudflare...");
+            _lblTunnelUrl.ForeColor = Color.FromArgb(180, 83, 9);
+        }
+
         private void ShowTunnelConfigDialog()
         {
             using (var dlg = new Form())
             {
-                dlg.Text = "PrintAway Resilient Tunnel Engine (Self-Healing + Permanent Mode)";
+                dlg.Text = "PrintAway Cloudflare-Only Tunnel Supervisor";
                 dlg.ClientSize = new Size(540, 355);
                 dlg.StartPosition = FormStartPosition.CenterParent;
                 dlg.FormBorderStyle = FormBorderStyle.FixedDialog;
@@ -1063,7 +1109,7 @@ namespace PrintAway.Gui
 
                 var lblTitle = new Label
                 {
-                    Text = "Permanent & Self-Healing Tunnel Configuration",
+                    Text = "Cloudflare-Only Resilient Tunnel Configuration",
                     Font = new Font("Segoe UI", 11f, FontStyle.Bold),
                     ForeColor = Color.FromArgb(15, 23, 42),
                     Location = new Point(18, 14),
@@ -1072,53 +1118,61 @@ namespace PrintAway.Gui
 
                 var lblDesc = new Label
                 {
-                    Text = "Auto mode uses a Cloudflare tunnel (signing up via the PrintAway relay if trycloudflare.com is blocked) and only drops to localhost.run while Cloudflare is down.\nFor heavy print load (100% uptime, fixed URL, zero 429 rate-limits), paste a free Cloudflare Named Token:",
+                    Text = "Cloudflare-only connectivity. Auto mode prefers a Production Named Tunnel (permanent URL, zero 429 limits), otherwise uses Cloudflare Quick Tunnel with automatic PrintAway Relay fallback.",
                     Font = new Font("Segoe UI", 8.25f),
                     ForeColor = Color.FromArgb(100, 116, 139),
                     Location = new Point(20, 42),
                     Size = new Size(500, 36)
                 };
 
-                var lblMode = new Label { Text = "Tunnel Provider Mode:", Location = new Point(20, 85), AutoSize = true, Font = new Font("Segoe UI", 8.5f, FontStyle.Bold) };
+                var lblMode = new Label { Text = "Cloudflare Tunnel Mode:", Location = new Point(20, 85), AutoSize = true, Font = new Font("Segoe UI", 8.5f, FontStyle.Bold) };
                 var cmbMode = new ComboBox { Location = new Point(20, 105), Width = 495, DropDownStyle = ComboBoxStyle.DropDownList };
-                cmbMode.Items.Add("Automatic: Cloudflare Quick Tunnel with localhost.run fallback");
-                cmbMode.Items.Add("Cloudflare Named Tunnel (requires token and public hostname)");
-                cmbMode.Items.Add("Built-in Windows OpenSSH Only (localhost.run - Zero Config)");
+                cmbMode.Items.Add("Automatic: Cloudflare (Named Tunnel if configured, else Quick + Relay)");
+                cmbMode.Items.Add("Cloudflare Named Tunnel (Production — Token + Permanent Hostname)");
+                cmbMode.Items.Add("Cloudflare Quick Tunnel (Development — Direct + Relay Fallback)");
                 cmbMode.Items.Add("Custom Static Domain / Reverse Proxy");
 
-                var lblToken = new Label { Text = "Cloudflare Named Tunnel Token (Free from Cloudflare Zero Trust -> Tunnels -> http://127.0.0.1:8080):", Location = new Point(20, 140), AutoSize = true, Font = new Font("Segoe UI", 8.5f, FontStyle.Bold) };
+                var lblToken = new Label { Text = "Cloudflare Named Tunnel Token (Zero Trust -> Tunnels -> http://127.0.0.1:8080):", Location = new Point(20, 140), AutoSize = true, Font = new Font("Segoe UI", 8.5f, FontStyle.Bold) };
                 var txtToken = new TextBox { Location = new Point(20, 160), Width = 495, UseSystemPasswordChar = true };
 
                 var lblCustom = new Label { Text = "Public Hostname for Named Tunnel / Custom Proxy (e.g. https://station1.yourdomain.com):", Location = new Point(20, 195), AutoSize = true, Font = new Font("Segoe UI", 8.5f, FontStyle.Bold) };
                 var txtCustom = new TextBox { Location = new Point(20, 215), Width = 495 };
 
-                // Pre-populate from station.json
+                // Pre-populate from station.json / TunnelManager config
                 string curToken = "";
                 string curCustom = "";
                 string curMode = "auto";
-                try
+                if (_tunnel != null)
                 {
-                    string cfgPath = Path.Combine(_repoRoot, "config", "station.json");
-                    if (!File.Exists(cfgPath)) cfgPath = Path.Combine(_repoRoot, "station.json");
-                    if (File.Exists(cfgPath))
+                    _tunnel.ReadConfig(out curToken, out curCustom, out curMode);
+                }
+                else
+                {
+                    try
                     {
-                        var serializer = new System.Web.Script.Serialization.JavaScriptSerializer();
-                        var d = serializer.Deserialize<Dictionary<string, object>>(File.ReadAllText(cfgPath));
-                        if (d != null)
+                        string cfgPath = Path.Combine(_repoRoot, "config", "station.json");
+                        if (!File.Exists(cfgPath)) cfgPath = Path.Combine(_repoRoot, "station.json");
+                        if (File.Exists(cfgPath))
                         {
-                            if (d.ContainsKey("cloudflareTunnelToken") && d["cloudflareTunnelToken"] != null) curToken = Convert.ToString(d["cloudflareTunnelToken"]);
-                            if (d.ContainsKey("customTunnelUrl") && d["customTunnelUrl"] != null) curCustom = Convert.ToString(d["customTunnelUrl"]);
-                            if (d.ContainsKey("tunnelProvider") && d["tunnelProvider"] != null) curMode = Convert.ToString(d["tunnelProvider"]).ToLowerInvariant();
+                            var serializer = new System.Web.Script.Serialization.JavaScriptSerializer();
+                            var d = serializer.Deserialize<Dictionary<string, object>>(File.ReadAllText(cfgPath));
+                            if (d != null)
+                            {
+                                if (d.ContainsKey("cloudflareTunnelToken") && d["cloudflareTunnelToken"] != null) curToken = Convert.ToString(d["cloudflareTunnelToken"]);
+                                if (d.ContainsKey("customTunnelUrl") && d["customTunnelUrl"] != null) curCustom = Convert.ToString(d["customTunnelUrl"]);
+                                if (d.ContainsKey("tunnelProvider") && d["tunnelProvider"] != null) curMode = TunnelManager.NormalizeCloudflareMode(Convert.ToString(d["tunnelProvider"]));
+                            }
                         }
                     }
+                    catch { }
                 }
-                catch { }
 
-                txtToken.Text = curToken;
-                txtCustom.Text = curCustom;
-                if (curMode == "cloudflare") cmbMode.SelectedIndex = 1;
-                else if (curMode == "openssh") cmbMode.SelectedIndex = 2;
-                else if (curMode == "custom") cmbMode.SelectedIndex = 3;
+                txtToken.Text = curToken ?? "";
+                txtCustom.Text = curCustom ?? "";
+                string normMode = TunnelManager.NormalizeCloudflareMode(curMode);
+                if (normMode == "named") cmbMode.SelectedIndex = 1;
+                else if (normMode == "quick") cmbMode.SelectedIndex = 2;
+                else if (normMode == "custom") cmbMode.SelectedIndex = 3;
                 else cmbMode.SelectedIndex = 0;
 
                 var btnTest = new Button
@@ -1164,14 +1218,20 @@ namespace PrintAway.Gui
                 btnSave.Click += (s, e) =>
                 {
                     string selectedMode = "auto";
-                    if (cmbMode.SelectedIndex == 1) selectedMode = "cloudflare";
-                    else if (cmbMode.SelectedIndex == 2) selectedMode = "openssh";
+                    if (cmbMode.SelectedIndex == 1) selectedMode = "named";
+                    else if (cmbMode.SelectedIndex == 2) selectedMode = "quick";
                     else if (cmbMode.SelectedIndex == 3) selectedMode = "custom";
 
-                    if ((selectedMode == "cloudflare" && string.IsNullOrWhiteSpace(txtToken.Text)) ||
-                        ((selectedMode == "cloudflare" || selectedMode == "custom") && !TunnelManager.IsValidPublicTunnelUrl(txtCustom.Text)))
+                    int? svcPid;
+                    bool hasService = TunnelManager.TryDetectRunningCloudflaredService(out svcPid);
+                    if (selectedMode == "named" && string.IsNullOrWhiteSpace(txtToken.Text) && !hasService)
                     {
-                        MessageBox.Show("Enter the public HTTPS hostname and, for a named tunnel, the connector token.", "Tunnel Configuration", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                        MessageBox.Show("Enter a Cloudflare Named Tunnel token (or run the cloudflared Windows service).", "Tunnel Configuration", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                        return;
+                    }
+                    if (selectedMode == "custom" && !TunnelManager.IsValidPublicTunnelUrl(txtCustom.Text))
+                    {
+                        MessageBox.Show("Enter a valid public HTTPS hostname for the custom tunnel.", "Tunnel Configuration", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                         return;
                     }
 
@@ -1180,7 +1240,7 @@ namespace PrintAway.Gui
                     UpdateStationJson("customTunnelUrl", txtCustom.Text.Trim());
 
                     dlg.Close();
-                    _lblTunnelUrl.Text = "⏳ Tunnel: Reconnecting with new configuration...";
+                    _lblTunnelUrl.Text = "⏳ Tunnel: Reconnecting Cloudflare supervisor...";
                     _lblTunnelUrl.ForeColor = Color.FromArgb(180, 83, 9);
                     if (_tunnel != null)
                     {

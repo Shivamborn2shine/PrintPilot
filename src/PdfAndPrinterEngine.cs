@@ -89,11 +89,21 @@ namespace PrintAway.Engine
     public static class PdfAndPrinterEngine
     {
         private static readonly Regex PageObjRegex = new Regex(@"/Type\s*/Page\b(?![sS])", RegexOptions.Compiled);
-        private static readonly Regex PagesCountRegex = new Regex(@"/Type\s*/Pages\b[^>]*?/Count\s+(\d+)", RegexOptions.Compiled | RegexOptions.Singleline);
+        private static readonly Regex PagesCountRegex = new Regex(@"<<[^<>]*?/Type\s*/Pages\b[^<>]*?/Count\s+(\d+)", RegexOptions.Compiled | RegexOptions.Singleline);
+        private static readonly Regex PagesCountReverseRegex = new Regex(@"<<[^<>]*?/Count\s+(\d+)[^<>]*?/Type\s*/Pages\b", RegexOptions.Compiled | RegexOptions.Singleline);
+        private static readonly Regex ObjStmHeaderRegex = new Regex(@"<<[^<>]*?/ObjStm\b[^<>]*?>>\s*stream(?:\r\n|\n)", RegexOptions.Compiled | RegexOptions.Singleline);
         private static readonly Regex EncryptRegex = new Regex(@"/Encrypt\b", RegexOptions.Compiled);
         private static readonly Regex JsRegex = new Regex(@"/(?:JavaScript|JS)\b", RegexOptions.Compiled);
         private static readonly Regex VirtualPrinterRegex = new Regex(@"Microsoft Print to PDF|Microsoft XPS Document Writer|OneNote|Fax|Send To OneNote", RegexOptions.IgnoreCase | RegexOptions.Compiled);
         private static readonly Regex VirtualPortRegex = new Regex(@"^(?:PORTPROMPT:|nul:|SHRFAX:|FILE:)$", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+        public static bool IsPdfBytes(byte[] bytes)
+        {
+            if (bytes == null || bytes.Length < 8) return false;
+            int len = Math.Min(20, bytes.Length);
+            string head = Encoding.ASCII.GetString(bytes, 0, len);
+            return head.IndexOf("%PDF-", StringComparison.Ordinal) >= 0;
+        }
 
         public static bool IsImageBytes(byte[] bytes)
         {
@@ -285,11 +295,28 @@ namespace PrintAway.Engine
                 return null;
             }
 
+            if (IsPdfBytes(docBytes))
+            {
+                return docBytes;
+            }
+
+            if (IsImageBytes(docBytes))
+            {
+                byte[] imgPdf = ConvertImageToA4Pdf(docBytes);
+                if (imgPdf != null && imgPdf.Length > 0) return imgPdf;
+            }
+
             string ext = Path.GetExtension(filename ?? "").ToLowerInvariant();
             if (string.IsNullOrEmpty(ext))
             {
                 if (IsRtfBytes(docBytes)) ext = ".rtf";
                 else if (IsZipArchiveBytes(docBytes)) ext = ".docx";
+            }
+
+            if ((ext == ".docx" || IsZipArchiveBytes(docBytes)) && IsRawPdfTextDumpInDocx(docBytes))
+            {
+                failureReason = "This Word (.docx) file contains raw PDF source code instead of a formatted document (typically caused by opening a PDF as plain text and saving as .docx). Please upload the original .pdf file directly instead.";
+                return null;
             }
 
             // Tier 1: High-fidelity local Office converters if installed on the shop PC (LibreOffice headless or MS Word COM)
@@ -531,6 +558,144 @@ namespace PrintAway.Engine
                 Trace.WriteLine("[PdfAndPrinterEngine] Word COM fallback error: " + threadEx.Message);
             }
             return resultBytes;
+        }
+
+        private static bool IsRawPdfTextDumpInDocx(byte[] docxBytes)
+        {
+            if (docxBytes == null || !IsZipArchiveBytes(docxBytes)) return false;
+            try
+            {
+                using (var ms = new MemoryStream(docxBytes))
+                using (var archive = new ZipArchive(ms, ZipArchiveMode.Read))
+                {
+                    ZipArchiveEntry docEntry = archive.GetEntry("word/document.xml");
+                    if (docEntry == null) return false;
+
+                    var settings = new XmlReaderSettings
+                    {
+                        DtdProcessing = DtdProcessing.Prohibit,
+                        XmlResolver = null
+                    };
+                    var leadingSb = new StringBuilder();
+                    int nonEmptyRuns = 0;
+                    bool startsWithPdf = false;
+                    bool hasPdfMarker = false;
+                    string carry = "";
+
+                    using (var entryStream = docEntry.Open())
+                    using (var reader = XmlReader.Create(entryStream, settings))
+                    {
+                        while (reader.Read())
+                        {
+                            if (reader.NodeType == XmlNodeType.Element &&
+                                reader.LocalName == "t")
+                            {
+                                string text = reader.ReadElementContentAsString();
+                                if (string.IsNullOrEmpty(text)) continue;
+
+                                if (nonEmptyRuns < 10)
+                                {
+                                    if (!string.IsNullOrWhiteSpace(text))
+                                    {
+                                        leadingSb.Append(text.TrimStart());
+                                        nonEmptyRuns++;
+                                        if (!startsWithPdf && leadingSb.Length >= 5)
+                                        {
+                                            startsWithPdf = leadingSb.ToString().TrimStart().StartsWith("%PDF-", StringComparison.Ordinal);
+                                            if (!startsWithPdf) return false;
+                                        }
+                                    }
+                                }
+                                else if (!startsWithPdf)
+                                {
+                                    return false;
+                                }
+
+                                string window = carry + text;
+                                if (window.IndexOf("endobj", StringComparison.Ordinal) >= 0 ||
+                                    window.IndexOf("%%EOF", StringComparison.Ordinal) >= 0)
+                                {
+                                    hasPdfMarker = true;
+                                    if (startsWithPdf) return true;
+                                }
+                                carry = window.Length > 16 ? window.Substring(window.Length - 16) : window;
+                            }
+                        }
+                    }
+
+                    if (!startsWithPdf && leadingSb.Length > 0)
+                    {
+                        startsWithPdf = leadingSb.ToString().TrimStart().StartsWith("%PDF-", StringComparison.Ordinal);
+                    }
+                    return startsWithPdf && hasPdfMarker;
+                }
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private static string ExtractObjectStreamText(byte[] fileBytes, string rawContent)
+        {
+            if (fileBytes == null || string.IsNullOrEmpty(rawContent)) return "";
+            const int MaxPerStreamBytes = 2 * 1024 * 1024;
+            const int MaxTotalBytes = 16 * 1024 * 1024;
+            var sb = new StringBuilder();
+            int totalDecoded = 0;
+            Encoding latin1 = Encoding.GetEncoding("ISO-8859-1");
+
+            foreach (Match m in ObjStmHeaderRegex.Matches(rawContent))
+            {
+                if (totalDecoded >= MaxTotalBytes) break;
+                int dataStart = m.Index + m.Length;
+                int endIdx = rawContent.IndexOf("endstream", dataStart, StringComparison.Ordinal);
+                if (endIdx <= dataStart) continue;
+
+                int dataEnd = endIdx;
+                while (dataEnd > dataStart && (fileBytes[dataEnd - 1] == '\r' || fileBytes[dataEnd - 1] == '\n'))
+                {
+                    dataEnd--;
+                }
+                int dataLen = dataEnd - dataStart;
+                if (dataLen <= 6) continue;
+
+                byte cmf = fileBytes[dataStart];
+                byte flg = fileBytes[dataStart + 1];
+                if ((cmf & 0x0F) != 8 || (((cmf << 8) | flg) % 31 != 0)) continue;
+
+                int headerSkip = 2 + ((flg & 0x20) != 0 ? 4 : 0);
+                if (dataLen <= headerSkip) continue;
+
+                try
+                {
+                    using (var compStream = new MemoryStream(fileBytes, dataStart + headerSkip, dataLen - headerSkip, false))
+                    using (var deflate = new DeflateStream(compStream, CompressionMode.Decompress))
+                    using (var outMs = new MemoryStream())
+                    {
+                        byte[] buf = new byte[16384];
+                        int read;
+                        int streamBytes = 0;
+                        while ((read = deflate.Read(buf, 0, buf.Length)) > 0)
+                        {
+                            int allow = Math.Min(read, Math.Min(MaxPerStreamBytes - streamBytes, MaxTotalBytes - totalDecoded));
+                            if (allow <= 0) break;
+                            outMs.Write(buf, 0, allow);
+                            streamBytes += allow;
+                            totalDecoded += allow;
+                            if (streamBytes >= MaxPerStreamBytes || totalDecoded >= MaxTotalBytes) break;
+                        }
+                        if (outMs.Length > 0)
+                        {
+                            sb.Append(latin1.GetString(outMs.ToArray()));
+                            sb.Append('\n');
+                        }
+                    }
+                }
+                catch { }
+            }
+
+            return sb.ToString();
         }
 
         private static List<DocParagraphBlock> ExtractDocxBlocks(byte[] docxBytes)
@@ -1147,10 +1312,20 @@ namespace PrintAway.Engine
                 return result;
             }
 
-            // Count pages via /Type /Page leaf nodes, fallback to /Type /Pages /Count
-            int leafPages = PageObjRegex.Matches(rawContent).Count;
+            // Decompress PDF 1.5+ /ObjStm object streams (when present) before counting pages
+            string scanContent = rawContent;
+            if (rawContent.IndexOf("/ObjStm", StringComparison.Ordinal) >= 0)
+            {
+                string objStmText = ExtractObjectStreamText(fileBytes, rawContent);
+                if (!string.IsNullOrEmpty(objStmText))
+                {
+                    scanContent = rawContent + "\n" + objStmText;
+                }
+            }
+
+            // Prefer authoritative /Type /Pages /Count (matching both field orders), fallback to /Type /Page leaf count
             int maxReportedPages = 0;
-            foreach (Match m in PagesCountRegex.Matches(rawContent))
+            foreach (Match m in PagesCountRegex.Matches(scanContent))
             {
                 int val;
                 if (int.TryParse(m.Groups[1].Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out val))
@@ -1158,8 +1333,17 @@ namespace PrintAway.Engine
                     if (val > maxReportedPages) maxReportedPages = val;
                 }
             }
+            foreach (Match m in PagesCountReverseRegex.Matches(scanContent))
+            {
+                int val;
+                if (int.TryParse(m.Groups[1].Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out val))
+                {
+                    if (val > maxReportedPages) maxReportedPages = val;
+                }
+            }
+            int leafPages = PageObjRegex.Matches(scanContent).Count;
 
-            int detectedPages = leafPages > 0 ? leafPages : maxReportedPages;
+            int detectedPages = maxReportedPages > 0 ? maxReportedPages : leafPages;
             if (detectedPages <= 0)
             {
                 result.IsValid = false;

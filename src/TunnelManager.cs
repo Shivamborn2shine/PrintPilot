@@ -4,24 +4,68 @@ using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Net;
+using System.Net.NetworkInformation;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
 using System.Web.Script.Serialization;
+using Microsoft.Win32;
 
 namespace PrintAway.Tunnel
 {
+    public enum TunnelState
+    {
+        STOPPED,
+        CONNECTING,
+        CONNECTED,
+        DEGRADED,
+        COOLDOWN,
+        RECONNECTING,
+        OFFLINE
+    }
+
+    public sealed class TunnelStatusSnapshot
+    {
+        public TunnelState State;
+        public string StateName;
+        public string DisplayStatus;
+        public string Mode;
+        public string ModeLabel;
+        public int? ProcessId;
+        public string PublicUrl;
+        public bool IsOnline;
+        public DateTime? LastSuccessfulHealthCheckUtc;
+        public string LastFailureReason;
+        public int RetryCount;
+        public DateTime? NextRetryUtc;
+        public int Generation;
+        public bool ViaRelay;
+        public int EdgeConnections;
+    }
+
+    /// <summary>
+    /// Single Cloudflare-only tunnel supervisor for PrintAway (ported from ScanDrop's architecture).
+    /// Exclusively manages Cloudflare Named Tunnels (Production, including Windows Service mode),
+    /// Custom Static Domains, and Cloudflare Quick Tunnels (with PrintAway Vercel relay and QUIC/HTTP2
+    /// internal fallbacks). Never launches OpenSSH, localhost.run, ngrok, Serveo, or Pinggy.
+    /// </summary>
     public sealed class TunnelManager : IDisposable
     {
-        private static readonly Regex CloudflareUrlRegex = new Regex(@"https://(?!api\.|pkg\.|update\.|staging\.|www\.)([a-zA-Z0-9-]{5,}\.trycloudflare\.com)", RegexOptions.Compiled | RegexOptions.IgnoreCase);
-        private static readonly Regex SshUrlRegex = new Regex(@"https://[a-zA-Z0-9.-]+\.lhr\.(?:life|rocks|pro)", RegexOptions.Compiled | RegexOptions.IgnoreCase);
+        private static readonly Regex CloudflareUrlRegex = new Regex(
+            @"https://(?!api\.|pkg\.|update\.|staging\.|www\.)([a-zA-Z0-9-]{5,}\.trycloudflare\.com)",
+            RegexOptions.Compiled | RegexOptions.IgnoreCase);
 
-        /// <summary>How long to stay on the localhost.run backup before trying Cloudflare again.</summary>
-        private const int CloudflareRetryMinutes = 15;
+        private static readonly Regex RetryAfterSecondsRegex = new Regex(
+            @"retry[-\s]?after[\s:=]+(\d{1,5})",
+            RegexOptions.Compiled | RegexOptions.IgnoreCase);
 
-        /// <summary>Consecutive 15s watchdog failures tolerated before a Cloudflare tunnel is replaced (= new URL).</summary>
-        private const int CloudflareEdgeFailureLimit = 8;
-        private const int CloudflarePublicFailureLimit = 12;
+        private static readonly Regex ServicePidRegex = new Regex(
+            @"PID\s*:\s*(\d+)",
+            RegexOptions.Compiled | RegexOptions.IgnoreCase);
+
+        private static readonly Regex ReadyConnectionsRegex = new Regex(
+            @"""readyConnections""\s*:\s*(\d+)",
+            RegexOptions.Compiled);
 
         private readonly string _rootDir;
         private readonly int _localPort;
@@ -30,38 +74,66 @@ namespace PrintAway.Tunnel
         private string _registryTopic;
         private readonly object _lock = new object();
         private readonly object _publishLock = new object();
+        private readonly Random _rng = new Random();
 
+        private string _ownerName;
+        private string _ownerPhone;
+        private string _upiVpa;
+
+        // Supervisor state (strictly guarded by _lock)
+        private TunnelState _state = TunnelState.STOPPED;
+        private string _currentMode = "development_quick";
+        private string _modeLabel = "Cloudflare Quick Tunnel (Development)";
         private Process _tunnelProcess;
-        private Timer _broadcastTimer;
-        private Timer _watchdogTimer;
-        private string _candidateTunnelUrl;
-        private bool _quickAwaitingEdge;
-        private bool _candidateViaRelay;
-        private string _liveTunnelUrl;
-        private string _activeProviderName;
-        private string _healthStatus = "Initializing";
-        private DateTime? _lastHealthOkUtc;
-        private DateTime _lastNtfyPublishUtc = DateTime.MinValue;
-        private string _lastNtfyPublishedUrl;
-        private DateTime _cloudflareCooldownUntilUtc = DateTime.MinValue;
-        private int _throttleSwitchGen;
-        private static readonly Regex LocalhostRunThrottleRegex = new Regex(@"is being slowed|have been slowed by|will be slowed", RegexOptions.Compiled | RegexOptions.IgnoreCase);
-        private static readonly Regex ReadyConnectionsRegex = new Regex(@"""readyConnections""\s*:\s*(\d+)", RegexOptions.Compiled);
-
-        // Cloudflare health, read from cloudflared's local /ready endpoint (works even where this PC
-        // cannot open *.trycloudflare.com itself).
-        private bool _quickViaRelay;
+        private int? _processId;
+        private bool _usingWindowsService;
+        private string _publicUrl;
+        private string _pendingCandidateUrl;
+        private int _edgeRegisteredGen;
+        private int _verificationStartedGen;
         private int _metricsPort;
-        private int _edgeFailures;
-        private int _publicFailures;
+        private bool _quickViaRelay;
+        private bool _quickRouteTriedAlternate;
+        private bool _quickUseQuic;
         private bool _publicProbeEverOk;
+        private int _lastEdgeConnections;
+        private DateTime? _lastSuccessfulHealthCheckUtc;
+        private string _lastFailureReason;
+        private string _lastStderrError;
+        private int _lastStderrErrorGen;
+        private int _retryCount;
+        private int _rateLimitHits;
+        private int _consecutiveHealthFailures;
+        private DateTime? _nextRetryUtc;
+        private DateTime _cooldownUntilUtc = DateTime.MinValue;
         private int _generation;
         private bool _disposed;
-        private bool _isSwitchingToFallback;
-        private int _probeInFlight;
+        private bool _probeInFlight;
+        private bool _eventsHooked;
+
+        private DateTime _lastNtfyPublishUtc = DateTime.MinValue;
+        private string _lastNtfyPublishedUrl;
+
+        private Timer _broadcastTimer;
+        private Timer _watchdogTimer;
+        private Timer _retryTimer;
+        private Timer _startupGuardTimer;
 
         public event Action<string> OnTunnelUrlCaptured;
         public event Action<string> OnStatusMessage;
+        public event Action<TunnelStatusSnapshot> OnStateChanged;
+
+        // Backward-compatible accessors backed by thread-safe snapshot
+        public string LiveTunnelUrl { get { return GetStatusSnapshot().PublicUrl; } }
+        public string ActiveProviderName { get { return GetStatusSnapshot().ModeLabel; } }
+        public string CurrentHealthStatus { get { return GetStatusSnapshot().DisplayStatus; } }
+        public DateTime? LastHealthOkUtc { get { return GetStatusSnapshot().LastSuccessfulHealthCheckUtc; } }
+        public TunnelState State { get { return GetStatusSnapshot().State; } }
+
+        private static string QuickTunnelRelayUrl
+        {
+            get { return PrintAway.Config.StationConfig.ActiveStorefrontUrl.TrimEnd('/') + "/api/cf-quick"; }
+        }
 
         public static string GetRegistryTopicForShop(string shopId)
         {
@@ -79,19 +151,124 @@ namespace PrintAway.Tunnel
             string clean = url.Trim().TrimEnd('/');
             if (!clean.StartsWith("https://", StringComparison.OrdinalIgnoreCase)) return false;
             if (clean.Length < 12) return false;
-            if (clean.IndexOf("api.trycloudflare.com", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                clean.IndexOf("pkg.trycloudflare.com", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                clean.IndexOf("update.trycloudflare.com", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                clean.IndexOf("staging.trycloudflare.com", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                clean.IndexOf("www.trycloudflare.com", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                clean.IndexOf("localhost.run", StringComparison.OrdinalIgnoreCase) >= 0)
+
+            string lower = clean.ToLowerInvariant();
+            // Reject Cloudflare utility/API hostnames and ALL third-party tunnel providers
+            string[] forbidden = new[]
             {
-                return false;
+                "api.trycloudflare.com",
+                "pkg.trycloudflare.com",
+                "update.trycloudflare.com",
+                "staging.trycloudflare.com",
+                "www.trycloudflare.com",
+                "localhost.run",
+                ".lhr.life",
+                ".lhr.rocks",
+                ".lhr.pro",
+                "pinggy.link",
+                "pinggy.io",
+                "serveo.net",
+                "ngrok.io",
+                "ngrok-free.app",
+                "ngrok-free.dev",
+                "loca.lt"
+            };
+            for (int i = 0; i < forbidden.Length; i++)
+            {
+                if (lower.IndexOf(forbidden[i], StringComparison.Ordinal) >= 0) return false;
             }
+
             Uri parsed;
             if (!Uri.TryCreate(clean, UriKind.Absolute, out parsed)) return false;
-            if (string.IsNullOrEmpty(parsed.Host) || parsed.Host.IndexOf('.') < 0) return false;
+            return !string.IsNullOrEmpty(parsed.Host) && parsed.Host.IndexOf('.') >= 0;
+        }
+
+        public static string NormalizeCloudflareMode(string raw)
+        {
+            string m = (raw ?? "auto").Trim().ToLowerInvariant();
+            if (m == "named" || m == "production" || m == "production_named" || m == "service" || m == "cloudflare")
+                return "named";
+            if (m == "quick" || m == "development" || m == "development_quick")
+                return "quick";
+            if (m == "custom")
+                return "custom";
+            // Legacy openssh / pinggy values normalize strictly to Cloudflare auto (prefers Named when configured)
+            return "auto";
+        }
+
+        public static bool IsCloudflareRateLimit(string line, out int retryAfterSeconds)
+        {
+            retryAfterSeconds = 0;
+            if (string.IsNullOrWhiteSpace(line)) return false;
+
+            bool hasExplicitRateLimit =
+                line.IndexOf("status 429", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                line.IndexOf("429 too many requests", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                line.IndexOf("too many requests", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                line.IndexOf("rate limit", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                line.IndexOf("ratelimit", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                line.IndexOf("tunnelstore request failed", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                line.IndexOf("\"code\":10000", StringComparison.OrdinalIgnoreCase) >= 0;
+
+            bool isNetworkOrTimeoutError =
+                line.IndexOf("context deadline exceeded", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                line.IndexOf("i/o timeout", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                line.IndexOf("dial tcp", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                line.IndexOf("connection refused", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                line.IndexOf("connection reset", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                line.IndexOf("no such host", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                line.IndexOf("tls handshake timeout", StringComparison.OrdinalIgnoreCase) >= 0;
+
+            if (isNetworkOrTimeoutError && !hasExplicitRateLimit) return false;
+            if (!hasExplicitRateLimit) return false;
+
+            var m = RetryAfterSecondsRegex.Match(line);
+            if (m.Success)
+            {
+                int parsed;
+                if (int.TryParse(m.Groups[1].Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out parsed))
+                {
+                    retryAfterSeconds = Math.Max(60, Math.Min(1800, parsed));
+                }
+            }
             return true;
+        }
+
+        private static string ExtractStderrSummary(string line)
+        {
+            if (string.IsNullOrWhiteSpace(line)) return null;
+            if (line.IndexOf("ERR", StringComparison.OrdinalIgnoreCase) < 0 &&
+                line.IndexOf("failed to", StringComparison.OrdinalIgnoreCase) < 0 &&
+                line.IndexOf("context deadline", StringComparison.OrdinalIgnoreCase) < 0 &&
+                line.IndexOf("timeout", StringComparison.OrdinalIgnoreCase) < 0 &&
+                line.IndexOf("error", StringComparison.OrdinalIgnoreCase) < 0)
+            {
+                return null;
+            }
+            string clean = line.Trim();
+            int errIdx = clean.IndexOf("failed to ", StringComparison.OrdinalIgnoreCase);
+            if (errIdx > 0 && errIdx < 40) clean = clean.Substring(errIdx);
+            if (clean.Length > 160) clean = clean.Substring(0, 157) + "...";
+            return clean;
+        }
+
+        public static string FormatDisplayStatus(TunnelState state)
+        {
+            switch (state)
+            {
+                case TunnelState.CONNECTED:
+                    return "Cloudflare Connected";
+                case TunnelState.DEGRADED:
+                    return "Cloudflare Degraded — Verifying";
+                case TunnelState.CONNECTING:
+                    return "Connecting Cloudflare...";
+                case TunnelState.COOLDOWN:
+                case TunnelState.RECONNECTING:
+                case TunnelState.OFFLINE:
+                    return "Cloudflare Offline — Reconnecting";
+                default:
+                    return "Stopped";
+            }
         }
 
         public TunnelManager(string rootDir, int localPort, string shopId, string shopName)
@@ -101,14 +278,37 @@ namespace PrintAway.Tunnel
             _shopId = !string.IsNullOrWhiteSpace(shopId) ? shopId.Trim() : PrintAway.Config.StationConfig.UnconfiguredSlug;
             _shopName = !string.IsNullOrWhiteSpace(shopName) ? shopName.Trim() : _shopId;
             _registryTopic = GetRegistryTopicForShop(_shopId);
-            _activeProviderName = "Initializing";
             ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12 | SecurityProtocolType.Tls11 | SecurityProtocolType.Tls;
             ServicePointManager.DefaultConnectionLimit = 64;
+            HookSystemRecoveryEvents();
         }
 
-        private string _ownerName;
-        private string _ownerPhone;
-        private string _upiVpa;
+        public TunnelStatusSnapshot GetStatusSnapshot()
+        {
+            lock (_lock)
+            {
+                bool online = (_state == TunnelState.CONNECTED || _state == TunnelState.DEGRADED) &&
+                              IsValidPublicTunnelUrl(_publicUrl);
+                return new TunnelStatusSnapshot
+                {
+                    State = _state,
+                    StateName = _state.ToString(),
+                    DisplayStatus = FormatDisplayStatus(_state),
+                    Mode = _currentMode,
+                    ModeLabel = _modeLabel,
+                    ProcessId = _processId,
+                    PublicUrl = _publicUrl,
+                    IsOnline = online,
+                    LastSuccessfulHealthCheckUtc = _lastSuccessfulHealthCheckUtc,
+                    LastFailureReason = _lastFailureReason,
+                    RetryCount = _retryCount,
+                    NextRetryUtc = _nextRetryUtc,
+                    Generation = _generation,
+                    ViaRelay = _quickViaRelay,
+                    EdgeConnections = _lastEdgeConnections
+                };
+            }
+        }
 
         /// <summary>Real owner details used if the shop row has to be created in the registry.</summary>
         public void SetShopProfile(string ownerName, string ownerPhone, string upiVpa)
@@ -125,24 +325,129 @@ namespace PrintAway.Tunnel
 
         public void UpdateShopIdentity(string newShopId, string newShopName)
         {
+            string urlToPublish = null;
             lock (_lock)
             {
                 if (!string.IsNullOrWhiteSpace(newShopName)) _shopName = newShopName.Trim();
-                if (string.IsNullOrWhiteSpace(newShopId) || string.Equals(newShopId.Trim(), _shopId, StringComparison.OrdinalIgnoreCase)) return;
+                if (string.IsNullOrWhiteSpace(newShopId) || string.Equals(newShopId.Trim(), _shopId, StringComparison.OrdinalIgnoreCase))
+                    return;
                 _shopId = newShopId.Trim();
                 _registryTopic = GetRegistryTopicForShop(_shopId);
-                string url = _candidateTunnelUrl ?? _liveTunnelUrl;
-                ClearTunnelUrl("Connecting");
-                if (url != null) QueueTunnelCandidate(url, _generation, _quickAwaitingEdge, _candidateViaRelay);
+                if ((_state == TunnelState.CONNECTED || _state == TunnelState.DEGRADED) && IsValidPublicTunnelUrl(_publicUrl))
+                {
+                    urlToPublish = _publicUrl;
+                }
+            }
+            if (!string.IsNullOrEmpty(urlToPublish))
+            {
+                ThreadPool.QueueUserWorkItem(_ => PublishToRegistry(urlToPublish, true));
             }
         }
 
-        public string LiveTunnelUrl { get { return _liveTunnelUrl; } }
-        public string ActiveProviderName { get { return _activeProviderName; } }
-        public string CurrentHealthStatus { get { return _healthStatus; } }
-        public DateTime? LastHealthOkUtc { get { return _lastHealthOkUtc; } }
+        public int ComputeBackoffWithJitterMs(int retryCount, int baseDelayMs = 3000, int maxDelayMs = 120000)
+        {
+            int attempt = Math.Max(1, retryCount);
+            int shift = Math.Min(attempt - 1, 6);
+            long raw = (long)baseDelayMs << shift;
+            int capped = (int)Math.Min(maxDelayMs, raw);
+            double jitterFactor;
+            lock (_lock)
+            {
+                // Uniform jitter in [0.80, 1.25]
+                jitterFactor = 0.80 + (_rng.NextDouble() * 0.45);
+            }
+            return Math.Max(1000, (int)Math.Round(capped * jitterFactor));
+        }
 
-        private void ReadConfig(out string token, out string customUrl, out string providerMode)
+        private void HookSystemRecoveryEvents()
+        {
+            if (_eventsHooked) return;
+            _eventsHooked = true;
+            try
+            {
+                SystemEvents.PowerModeChanged += OnPowerModeChanged;
+                NetworkChange.NetworkAvailabilityChanged += OnNetworkAvailabilityChanged;
+            }
+            catch { }
+        }
+
+        private void OnPowerModeChanged(object sender, PowerModeChangedEventArgs e)
+        {
+            if (_disposed) return;
+            if (e.Mode == PowerModes.Resume)
+            {
+                Log("Windows resumed from sleep. Verifying Cloudflare Tunnel...");
+                ThreadPool.QueueUserWorkItem(_ =>
+                {
+                    Thread.Sleep(2500);
+                    if (_disposed) return;
+                    TunnelState st;
+                    bool inCooldown;
+                    lock (_lock)
+                    {
+                        st = _state;
+                        inCooldown = _state == TunnelState.COOLDOWN && DateTime.UtcNow < _cooldownUntilUtc;
+                    }
+                    if (inCooldown) return;
+                    if (st == TunnelState.CONNECTED || st == TunnelState.DEGRADED) RunWatchdogCheck();
+                    else Start();
+                });
+            }
+        }
+
+        private void OnNetworkAvailabilityChanged(object sender, NetworkAvailabilityEventArgs e)
+        {
+            if (_disposed) return;
+            if (!e.IsAvailable)
+            {
+                lock (_lock)
+                {
+                    if (_state == TunnelState.CONNECTED)
+                    {
+                        _lastFailureReason = "Network interface disconnected";
+                        TransitionStateLocked(TunnelState.DEGRADED);
+                        Log("Network connection lost. Marking Cloudflare Tunnel DEGRADED until confirmed...");
+                    }
+                }
+                return;
+            }
+
+            Log("Network connection restored. Verifying Cloudflare Tunnel...");
+            ThreadPool.QueueUserWorkItem(_ =>
+            {
+                Thread.Sleep(2000);
+                if (_disposed) return;
+                lock (_lock)
+                {
+                    if (_state == TunnelState.COOLDOWN && DateTime.UtcNow < _cooldownUntilUtc)
+                    {
+                        Log("Cloudflare rate-limit cooldown still active until " + _cooldownUntilUtc.ToLocalTime().ToString("HH:mm:ss") + ". Respecting retry interval.");
+                        return;
+                    }
+                    if (_state == TunnelState.OFFLINE || _state == TunnelState.RECONNECTING || _state == TunnelState.STOPPED)
+                    {
+                        _retryCount = 0;
+                        _nextRetryUtc = null;
+                        _quickRouteTriedAlternate = false;
+                        CancelRetryTimerLocked();
+                        BeginConnectLocked(TunnelState.RECONNECTING);
+                        return;
+                    }
+                }
+                RunWatchdogCheck();
+            });
+        }
+
+        private string ResolveConfigPath()
+        {
+            string cfgPath = Path.Combine(_rootDir, "config", "station.json");
+            if (File.Exists(cfgPath)) return cfgPath;
+            string rootCfg = Path.Combine(_rootDir, "station.json");
+            if (File.Exists(rootCfg)) return rootCfg;
+            return cfgPath;
+        }
+
+        public void ReadConfig(out string token, out string customUrl, out string providerMode)
         {
             token = null;
             customUrl = null;
@@ -150,12 +455,11 @@ namespace PrintAway.Tunnel
 
             try
             {
-                string cfgPath = Path.Combine(_rootDir, "config", "station.json");
-                if (!File.Exists(cfgPath)) cfgPath = Path.Combine(_rootDir, "station.json");
+                string cfgPath = ResolveConfigPath();
                 if (File.Exists(cfgPath))
                 {
                     var serializer = new JavaScriptSerializer();
-                    var dict = serializer.Deserialize<Dictionary<string, object>>(File.ReadAllText(cfgPath));
+                    var dict = serializer.Deserialize<Dictionary<string, object>>(File.ReadAllText(cfgPath, Encoding.UTF8));
                     if (dict != null)
                     {
                         if (dict.ContainsKey("cloudflareTunnelToken") && dict["cloudflareTunnelToken"] != null)
@@ -163,7 +467,7 @@ namespace PrintAway.Tunnel
                         if (dict.ContainsKey("customTunnelUrl") && dict["customTunnelUrl"] != null)
                             customUrl = Convert.ToString(dict["customTunnelUrl"]).Trim().TrimEnd('/');
                         if (dict.ContainsKey("tunnelProvider") && dict["tunnelProvider"] != null)
-                            providerMode = Convert.ToString(dict["tunnelProvider"]).Trim().ToLowerInvariant();
+                            providerMode = NormalizeCloudflareMode(Convert.ToString(dict["tunnelProvider"]));
                     }
                 }
             }
@@ -173,475 +477,759 @@ namespace PrintAway.Tunnel
                 token = Environment.GetEnvironmentVariable("CLOUDFLARE_TUNNEL_TOKEN");
             if (string.IsNullOrWhiteSpace(customUrl))
                 customUrl = Environment.GetEnvironmentVariable("CUSTOM_TUNNEL_URL");
+
+            providerMode = NormalizeCloudflareMode(providerMode);
         }
 
+        public void SaveConfig(string token, string customUrl, string providerMode)
+        {
+            string cleanToken = (token ?? "").Trim();
+            string cleanUrl = (customUrl ?? "").Trim().TrimEnd('/');
+            string cleanMode = NormalizeCloudflareMode(providerMode);
+
+            try
+            {
+                string cfgPath = ResolveConfigPath();
+                string dir = Path.GetDirectoryName(cfgPath);
+                if (!Directory.Exists(dir)) Directory.CreateDirectory(dir);
+                var ser = new JavaScriptSerializer();
+                Dictionary<string, object> dict = null;
+                if (File.Exists(cfgPath))
+                {
+                    dict = ser.Deserialize<Dictionary<string, object>>(File.ReadAllText(cfgPath, Encoding.UTF8));
+                }
+                if (dict == null) dict = new Dictionary<string, object>();
+                dict["tunnelProvider"] = cleanMode;
+                dict["cloudflareTunnelToken"] = cleanToken;
+                dict["customTunnelUrl"] = cleanUrl;
+                File.WriteAllText(cfgPath, ser.Serialize(dict), Encoding.UTF8);
+            }
+            catch { }
+
+            Restart();
+        }
+
+        /// <summary>
+        /// Idempotent single-flight Start(). Multiple simultaneous calls will NEVER launch
+        /// duplicate cloudflared processes or interrupt an active connection/cooldown.
+        /// </summary>
         public void Start()
         {
             lock (_lock)
             {
                 if (_disposed) return;
 
-                int gen = Interlocked.Increment(ref _generation);
-                KillOwnedOrphanTunnelProcesses();
-                StopProcessOnly();
-
-                ClearTunnelUrl("Connecting");
-                _isSwitchingToFallback = false;
-                _metricsPort = 0;
-
-                string token, customUrl, providerMode;
-                ReadConfig(out token, out customUrl, out providerMode);
-
-                // Ensure watchdog & heartbeat timers are always running
-                StartBroadcastTimer();
-                StartWatchdogTimer();
-
-                // Case A: Custom Static Domain / Reverse Proxy (without Cloudflare Named Token)
-                if (providerMode == "custom" || (providerMode == "auto" && !string.IsNullOrWhiteSpace(customUrl) && string.IsNullOrWhiteSpace(token)))
+                if (_state == TunnelState.CONNECTING || _state == TunnelState.CONNECTED || _state == TunnelState.DEGRADED)
                 {
-                    _activeProviderName = "Custom Static Domain";
-                    if (IsValidPublicTunnelUrl(customUrl)) QueueTunnelCandidate(customUrl, gen);
-                    else Log("Enter a valid HTTPS URL for the custom tunnel.");
                     return;
                 }
 
-                if (providerMode == "openssh")
+                if (_state == TunnelState.COOLDOWN && DateTime.UtcNow < _cooldownUntilUtc)
                 {
-                    StartOpenSshTunnel(gen);
+                    Log("Start() ignored during Cloudflare rate-limit cooldown until " + _cooldownUntilUtc.ToLocalTime().ToString("HH:mm:ss"));
                     return;
                 }
 
-                if (!string.IsNullOrWhiteSpace(token) || (providerMode == "cloudflare" && !string.IsNullOrWhiteSpace(customUrl)))
-                {
-                    if (string.IsNullOrWhiteSpace(token) || !IsValidPublicTunnelUrl(customUrl))
-                    {
-                        _activeProviderName = "Cloudflare Named Tunnel";
-                        Log("Set both the connector token and the public HTTPS hostname for the Cloudflare Named Tunnel.");
-                        return;
-                    }
-                    StartCloudflareNamedTunnel(token, customUrl, gen);
-                    return;
-                }
-
-                // Case E: Auto (also the old "pinggy" setting): Cloudflare Quick (direct or relay sign-up),
-                // localhost.run only while Cloudflare is cooling down.
-                if (DateTime.UtcNow < _cloudflareCooldownUntilUtc)
-                {
-                    Log("Cloudflare Quick Tunnel in cooldown. Using localhost.run until it ends...");
-                    StartOpenSshTunnel(gen);
-                }
-                else
-                {
-                    StartCloudflareQuickTunnel(gen);
-                }
+                StartBroadcastTimerLocked();
+                StartWatchdogTimerLocked();
+                BeginConnectLocked(TunnelState.CONNECTING);
             }
         }
 
-        private void StartCloudflareNamedTunnel(string token, string staticUrl, int gen)
+        /// <summary>
+        /// Explicit manual restart requested by user or config change.
+        /// Cancels pending retry/cooldown timers, stops the current owned cloudflared process,
+        /// and initiates one fresh Cloudflare connection attempt.
+        /// </summary>
+        public void Restart()
         {
-            if (_disposed || Volatile.Read(ref _generation) != gen) return;
+            lock (_lock)
+            {
+                if (_disposed) return;
+                Log("Restarting Cloudflare Tunnel connection...");
+                _retryCount = 0;
+                _rateLimitHits = 0;
+                _consecutiveHealthFailures = 0;
+                _cooldownUntilUtc = DateTime.MinValue;
+                _nextRetryUtc = null;
+                _lastFailureReason = null;
+                _quickRouteTriedAlternate = false;
+                CancelRetryTimerLocked();
+                StartBroadcastTimerLocked();
+                StartWatchdogTimerLocked();
+                BeginConnectLocked(TunnelState.CONNECTING);
+            }
+        }
+
+        public void Stop()
+        {
+            bool hadUrl;
+            lock (_lock)
+            {
+                hadUrl = !string.IsNullOrEmpty(_publicUrl);
+                Interlocked.Increment(ref _generation);
+                CancelRetryTimerLocked();
+                CancelStartupGuardLocked();
+                if (_watchdogTimer != null)
+                {
+                    try { _watchdogTimer.Dispose(); } catch { }
+                    _watchdogTimer = null;
+                }
+                if (_broadcastTimer != null)
+                {
+                    try { _broadcastTimer.Dispose(); } catch { }
+                    _broadcastTimer = null;
+                }
+                StopOwnedProcessOnlyLocked();
+                KillOrphanCloudflaredProcesses();
+                _publicUrl = null;
+                _pendingCandidateUrl = null;
+                _processId = null;
+                _usingWindowsService = false;
+                _metricsPort = 0;
+                _nextRetryUtc = null;
+                TransitionStateLocked(TunnelState.STOPPED);
+            }
+            if (hadUrl) FireCaptured("");
+        }
+
+        private void BeginConnectLocked(TunnelState initialState)
+        {
+            int gen = Interlocked.Increment(ref _generation);
+            CancelRetryTimerLocked();
+            CancelStartupGuardLocked();
+            StopOwnedProcessOnlyLocked();
+
+            bool hadUrl = !string.IsNullOrEmpty(_publicUrl);
+            _publicUrl = null;
+            _pendingCandidateUrl = null;
+            _edgeRegisteredGen = 0;
+            _verificationStartedGen = 0;
+            _metricsPort = 0;
+            _publicProbeEverOk = false;
+            _lastEdgeConnections = 0;
+            _lastStderrError = null;
+            _lastStderrErrorGen = 0;
+            _processId = null;
+            _usingWindowsService = false;
+            _consecutiveHealthFailures = 0;
+            _nextRetryUtc = null;
+            TransitionStateLocked(initialState);
+            if (hadUrl)
+            {
+                ThreadPool.QueueUserWorkItem(_ => FireCaptured(""));
+            }
+
+            string token, customUrl, mode;
+            ReadConfig(out token, out customUrl, out mode);
+
+            bool hasToken = !string.IsNullOrWhiteSpace(token);
+            bool hasHostname = IsValidPublicTunnelUrl(customUrl);
+            int? servicePid;
+            bool serviceRunning = TryDetectRunningCloudflaredService(out servicePid);
+
+            // Custom Static Domain / Reverse Proxy (when explicitly custom, or auto with static URL only)
+            if (mode == "custom" || (mode == "auto" && hasHostname && !hasToken && !serviceRunning))
+            {
+                _currentMode = "custom_static";
+                _modeLabel = "Custom Static Domain";
+                if (!hasHostname)
+                {
+                    ScheduleCloudflareRetryLocked(gen, "Enter a valid HTTPS URL for the custom tunnel.", false, 0);
+                    return;
+                }
+                Log("Verifying Custom Static Domain -> " + customUrl + "...");
+                _pendingCandidateUrl = customUrl;
+                _verificationStartedGen = gen;
+                StartEndpointVerificationAsync(customUrl, gen, 200, false);
+                return;
+            }
+
+            // Tier 1: Existing Cloudflare Windows Service + Permanent Hostname
+            if (mode != "quick" && hasHostname && serviceRunning)
+            {
+                _currentMode = "production_named";
+                _modeLabel = "Cloudflare Named Tunnel (Windows Service)";
+                _usingWindowsService = true;
+                _processId = servicePid;
+                Log("Detected running Cloudflare Windows Service (PID " + (servicePid.HasValue ? servicePid.Value.ToString(CultureInfo.InvariantCulture) : "service") + ") -> verifying " + customUrl + "...");
+                _pendingCandidateUrl = customUrl;
+                _verificationStartedGen = gen;
+                StartEndpointVerificationAsync(customUrl, gen, 500, false);
+                return;
+            }
+
+            // Tier 2: Cloudflare Named Tunnel process (using TUNNEL_TOKEN env var)
+            if (mode != "quick" && hasToken)
+            {
+                _currentMode = "production_named";
+                _modeLabel = "Cloudflare Named Tunnel (Production)";
+                StartCloudflareNamedTunnelLocked(token, customUrl, gen);
+                return;
+            }
+
+            if (mode == "named" && !hasToken && !serviceRunning)
+            {
+                ScheduleCloudflareRetryLocked(gen, "Production Named Tunnel selected, but no Cloudflare Tunnel Token or running cloudflared Windows Service is configured.", false, 0);
+                return;
+            }
+
+            // Tier 3: Cloudflare Quick Tunnel (with Direct <-> PrintAway Relay fallback + QUIC/HTTP2 alternation)
+            _currentMode = "development_quick";
+            _modeLabel = _quickViaRelay ? "Cloudflare Quick Tunnel (Relay Sign-Up)" : "Cloudflare Quick Tunnel (Development)";
+            StartCloudflareQuickTunnelLocked(gen);
+        }
+
+        private void StartCloudflareNamedTunnelLocked(string token, string staticUrl, int gen)
+        {
+            if (_disposed || _generation != gen) return;
+
+            KillOrphanCloudflaredProcesses();
 
             string exePath = EnsureCloudflared();
             if (string.IsNullOrEmpty(exePath))
             {
-                Log("Cloudflare binary unavailable. Retrying the named tunnel in 60s.");
-                ScheduleRestart(60000, gen);
+                ScheduleCloudflareRetryLocked(gen, "cloudflared.exe unavailable (download failed or offline).", false, 0);
                 return;
             }
 
             try
             {
-                Log("Starting authenticated Cloudflare Named Tunnel...");
-                _activeProviderName = "Cloudflare Named Tunnel";
-                _metricsPort = FindFreeLocalPort();
-                ResetCloudflareHealth();
+                int metricsPort = FindFreeLocalPort();
+                _metricsPort = metricsPort;
+                Log("Starting Cloudflare Named Tunnel (Production) -> 127.0.0.1:" + _localPort + "...");
 
                 var psi = new ProcessStartInfo
                 {
                     FileName = exePath,
-                    Arguments = string.Format(CultureInfo.InvariantCulture,
+                    Arguments = string.Format(
+                        CultureInfo.InvariantCulture,
                         "tunnel --no-autoupdate --protocol http2 --edge-ip-version 4 --retries 8 --grace-period 10s --metrics 127.0.0.1:{0} run",
-                        _metricsPort),
+                        metricsPort),
                     CreateNoWindow = true,
                     UseShellExecute = false,
                     RedirectStandardOutput = true,
                     RedirectStandardError = true,
                     WorkingDirectory = Path.GetDirectoryName(exePath)
                 };
+                // Pass credentials via environment variable rather than process CLI arguments
                 psi.EnvironmentVariables["TUNNEL_TOKEN"] = token;
 
-                _tunnelProcess = new Process { StartInfo = psi };
-                _tunnelProcess.OutputDataReceived += (s, e) => HandleNamedTunnelOutput(e.Data, staticUrl, gen);
-                _tunnelProcess.ErrorDataReceived += (s, e) => HandleNamedTunnelOutput(e.Data, staticUrl, gen);
-                _tunnelProcess.EnableRaisingEvents = true;
-                _tunnelProcess.Exited += (s, e) =>
-                {
-                    bool hadUrl;
-                    if (!HandleTunnelExit(gen, out hadUrl)) return;
-                    Log("Cloudflare Named Tunnel disconnected. Reconnecting automatically...");
-                    ScheduleRestart(hadUrl ? 5000 : 60000, gen);
-                };
+                var proc = new Process { StartInfo = psi, EnableRaisingEvents = true };
+                proc.OutputDataReceived += (s, e) => HandleNamedTunnelOutput(e.Data, staticUrl, gen);
+                proc.ErrorDataReceived += (s, e) => HandleNamedTunnelOutput(e.Data, staticUrl, gen);
+                proc.Exited += (s, e) => HandleProcessExited(gen, "Cloudflare Named Tunnel process exited");
 
-                _tunnelProcess.Start();
-                RecordOwnedProcess(_tunnelProcess);
-                _tunnelProcess.BeginOutputReadLine();
-                _tunnelProcess.BeginErrorReadLine();
+                proc.Start();
+                _tunnelProcess = proc;
+                RecordOwnedProcess(proc);
+                try { _processId = proc.Id; } catch { _processId = null; }
+                proc.BeginOutputReadLine();
+                proc.BeginErrorReadLine();
 
-                ThreadPool.QueueUserWorkItem(_ =>
-                {
-                    Thread.Sleep(60000);
-                    lock (_lock)
-                    {
-                        if (_disposed || _generation != gen || _candidateTunnelUrl != null || _liveTunnelUrl != null ||
-                            _tunnelProcess == null || _tunnelProcess.HasExited) return;
-                        Log("Cloudflare did not register an edge connection within 60s. Retrying the named tunnel.");
-                        Start();
-                    }
-                });
+                StartStartupGuardLocked(gen, 45000, "Cloudflare Named Tunnel timed out waiting for edge registration");
+                FireStateChangedLocked();
             }
             catch (Exception ex)
             {
-                Log("Error starting Cloudflare Named Tunnel: " + ex.Message + ". Retrying in 60s.");
-                ScheduleRestart(60000, gen);
+                ScheduleCloudflareRetryLocked(gen, "Failed to start Cloudflare Named Tunnel: " + ex.Message, false, 0);
             }
         }
 
         private void HandleNamedTunnelOutput(string line, string staticUrl, int gen)
         {
-            if (string.IsNullOrEmpty(line) || Volatile.Read(ref _generation) != gen) return;
+            if (string.IsNullOrEmpty(line)) return;
             AppendTunnelLog("[CF-Named] " + line);
 
-            if (line.IndexOf("Registered tunnel connection", StringComparison.OrdinalIgnoreCase) >= 0)
-            {
-                QueueTunnelCandidate(staticUrl, gen);
-            }
-            else if (line.IndexOf("Provided Tunnel token is not valid", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                     line.IndexOf("Unauthorized", StringComparison.OrdinalIgnoreCase) >= 0)
-            {
-                Log("Cloudflare rejected the connector credentials. Check the named tunnel token.");
-            }
-        }
-
-        // ---- Cloudflare quick tunnel ----------------------------------------------------------------
-        // cloudflared asks api.trycloudflare.com for a quick tunnel once, then carries all traffic over
-        // Cloudflare's edge on port 7844. Some networks block every *.trycloudflare.com name but still
-        // allow the edge, so the sign-up can also go through the storefront's relay (api/cf-quick on
-        // Vercel). Each start uses the route that last worked, then tries the other one.
-
-        private static string QuickTunnelRelayUrl
-        {
-            get { return PrintAway.Config.StationConfig.ActiveStorefrontUrl.TrimEnd('/') + "/api/cf-quick"; }
-        }
-
-        private void StartCloudflareQuickTunnel(int gen)
-        {
-            StartCloudflareQuickTunnel(gen, _quickViaRelay, false);
-        }
-
-        private void StartCloudflareQuickTunnel(int gen, bool viaRelay, bool isRetry)
-        {
+            bool shouldVerify = false;
+            bool connectedWithoutStaticUrl = false;
             lock (_lock)
             {
-                if (_disposed || Volatile.Read(ref _generation) != gen) return;
+                if (_disposed || _generation != gen) return;
 
-                string exePath = EnsureCloudflared();
-                if (string.IsNullOrEmpty(exePath))
+                if (line.IndexOf("Provided Tunnel token is not valid", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    line.IndexOf("Unauthorized", StringComparison.OrdinalIgnoreCase) >= 0)
                 {
-                    Log("Cloudflare binary not found. Activating localhost.run tunnel...");
-                    StartOpenSshTunnel(gen);
+                    ScheduleCloudflareRetryLocked(gen, "Cloudflare Named Tunnel token is invalid or unauthorized.", false, 0);
                     return;
                 }
 
-                try
+                int retryAfterSec;
+                if (IsCloudflareRateLimit(line, out retryAfterSec))
                 {
-                    StopProcessOnly();
-                    _isSwitchingToFallback = false;
-                    ClearTunnelUrl("Connecting");
-                    _metricsPort = FindFreeLocalPort();
-                    ResetCloudflareHealth();
-                    _activeProviderName = "Cloudflare Quick Tunnel";
-                    Log(viaRelay
-                        ? "Connecting Cloudflare Quick Tunnel (sign-up through the PrintAway relay)..."
-                        : "Connecting Cloudflare Quick Tunnel...");
-
-                    // --protocol http2: TCP 7844 gets through networks that drop QUIC/UDP.
-                    // --retries 8: cloudflared re-dials dropped edge connections itself for a few minutes
-                    //   before giving up, so a network blip keeps the same public URL.
-                    // --metrics: its /ready endpoint is how the watchdog checks health from this PC.
-                    string args = string.Format(
-                        CultureInfo.InvariantCulture,
-                        "tunnel --no-autoupdate --protocol http2 --edge-ip-version 4 --retries 8 --grace-period 10s " +
-                        "--metrics 127.0.0.1:{0} --url http://127.0.0.1:{1}",
-                        _metricsPort, _localPort);
-                    if (viaRelay) args += " --quick-service " + QuickTunnelRelayUrl;
-
-                    var psi = new ProcessStartInfo
-                    {
-                        FileName = exePath,
-                        Arguments = args,
-                        CreateNoWindow = true,
-                        UseShellExecute = false,
-                        RedirectStandardOutput = true,
-                        RedirectStandardError = true,
-                        WorkingDirectory = Path.GetDirectoryName(exePath)
-                    };
-
-                    _tunnelProcess = new Process { StartInfo = psi };
-                    _tunnelProcess.OutputDataReceived += (s, e) => HandleCloudflareOutput(e.Data, gen, viaRelay);
-                    _tunnelProcess.ErrorDataReceived += (s, e) => HandleCloudflareOutput(e.Data, gen, viaRelay);
-                    _tunnelProcess.EnableRaisingEvents = true;
-                    _tunnelProcess.Exited += (s, e) =>
-                    {
-                        bool hadUrl;
-                        if (!HandleTunnelExit(gen, out hadUrl)) return;
-
-                        if (hadUrl)
-                        {
-                            Log("Cloudflare Quick Tunnel ended. Reconnecting in 3s...");
-                            ScheduleRestart(3000, gen);
-                        }
-                        else
-                        {
-                            ThreadPool.QueueUserWorkItem(_ => OnQuickTunnelFailed(gen, viaRelay, isRetry, "Cloudflare Quick Tunnel sign-up failed"));
-                        }
-                    };
-
-                    _tunnelProcess.Start();
-                    RecordOwnedProcess(_tunnelProcess);
-                    _tunnelProcess.BeginOutputReadLine();
-                    _tunnelProcess.BeginErrorReadLine();
-
-                    // Allow time to provision the URL and register the edge connection.
-                    ThreadPool.QueueUserWorkItem(_ =>
-                    {
-                        Thread.Sleep(45000);
-                        OnQuickTunnelFailed(gen, viaRelay, isRetry, "Cloudflare Quick Tunnel did not come up within 45s");
-                    });
-                }
-                catch (Exception ex)
-                {
-                    Log("Cloudflare failed to start (" + ex.Message + "). Using localhost.run for now...");
-                    _cloudflareCooldownUntilUtc = DateTime.UtcNow.AddMinutes(CloudflareRetryMinutes);
-                    StartOpenSshTunnel(Interlocked.Increment(ref _generation));
-                }
-            }
-        }
-
-        // First failure: try the other sign-up route. Second failure: localhost.run until the cooldown ends.
-        private void OnQuickTunnelFailed(int gen, bool viaRelay, bool isRetry, string reason)
-        {
-            lock (_lock)
-            {
-                if (_disposed || Volatile.Read(ref _generation) != gen) return;
-                if (!string.IsNullOrEmpty(_liveTunnelUrl)) return;
-
-                int nextGen = Interlocked.Increment(ref _generation);
-                StopProcessOnly();
-
-                if (!isRetry)
-                {
-                    Log(reason + (viaRelay
-                        ? ". Trying direct sign-up with trycloudflare.com..."
-                        : ". This network may block trycloudflare.com; signing up through the PrintAway relay..."));
-                    StartCloudflareQuickTunnel(nextGen, !viaRelay, true);
+                    ScheduleCloudflareRetryLocked(gen, "Cloudflare rate limit (HTTP 429)", true, retryAfterSec);
                     return;
                 }
 
-                Log(reason + " on both sign-up routes. Using localhost.run (slower) and retrying Cloudflare in " +
-                    CloudflareRetryMinutes.ToString(CultureInfo.InvariantCulture) + " minutes.");
-                _cloudflareCooldownUntilUtc = DateTime.UtcNow.AddMinutes(CloudflareRetryMinutes);
-                StartOpenSshTunnel(nextGen);
+                string errSummary = ExtractStderrSummary(line);
+                if (!string.IsNullOrEmpty(errSummary))
+                {
+                    _lastStderrError = errSummary;
+                    _lastStderrErrorGen = gen;
+                }
+
+                if (line.IndexOf("Registered tunnel connection", StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    if (IsValidPublicTunnelUrl(staticUrl))
+                    {
+                        if (_state != TunnelState.CONNECTED &&
+                            !string.Equals(_pendingCandidateUrl, staticUrl, StringComparison.OrdinalIgnoreCase))
+                        {
+                            _pendingCandidateUrl = staticUrl;
+                            _verificationStartedGen = gen;
+                            shouldVerify = true;
+                        }
+                    }
+                    else if (_state != TunnelState.CONNECTED)
+                    {
+                        CancelStartupGuardLocked();
+                        _lastSuccessfulHealthCheckUtc = DateTime.UtcNow;
+                        _lastFailureReason = null;
+                        _retryCount = 0;
+                        _rateLimitHits = 0;
+                        _consecutiveHealthFailures = 0;
+                        _nextRetryUtc = null;
+                        TransitionStateLocked(TunnelState.CONNECTED);
+                        connectedWithoutStaticUrl = true;
+                    }
+                }
+            }
+
+            if (connectedWithoutStaticUrl)
+            {
+                Log("Cloudflare Named Tunnel edge registered (set Custom Hostname in Tunnel Config for public HTTP probing).");
+            }
+            if (shouldVerify)
+            {
+                StartEndpointVerificationAsync(staticUrl, gen, 2000, false);
             }
         }
 
-        private void HandleCloudflareOutput(string line, int gen, bool viaRelay)
+        private void StartCloudflareQuickTunnelLocked(int gen)
         {
-            if (string.IsNullOrEmpty(line) || Volatile.Read(ref _generation) != gen) return;
-            AppendTunnelLog("[CF-Quick] " + line);
+            if (_disposed || _generation != gen) return;
 
-            Match match = CloudflareUrlRegex.Match(line);
-            if (match.Success) QueueTunnelCandidate(match.Value, gen, true, viaRelay);
-        }
+            KillOrphanCloudflaredProcesses();
 
-        // ---- localhost.run backup ------------------------------------------------------------------
-        // Only used while Cloudflare is unavailable: its free tier throttles uploads heavily. The
-        // watchdog moves the station back to Cloudflare as soon as the Cloudflare cooldown ends.
-
-        private void StartOpenSshTunnel(int gen)
-        {
-            lock (_lock)
+            string exePath = EnsureCloudflared();
+            if (string.IsNullOrEmpty(exePath))
             {
-                if (_disposed || Volatile.Read(ref _generation) != gen) return;
-
-                try
-                {
-                    StopProcessOnly();
-                    _isSwitchingToFallback = false;
-                    ClearTunnelUrl("Connecting");
-                    _metricsPort = 0;
-                    string sshExe = FindOpenSshExecutable();
-                    Log("Connecting built-in OpenSSH Tunnel (localhost.run)...");
-                    _activeProviderName = "OpenSSH (localhost.run)";
-
-                    var psi = new ProcessStartInfo
-                    {
-                        FileName = sshExe,
-                        Arguments = string.Format(
-                            CultureInfo.InvariantCulture,
-                            "-T -o StrictHostKeyChecking=no -o UserKnownHostsFile=NUL -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -o ExitOnForwardFailure=yes -o ConnectTimeout=10 -o TCPKeepAlive=yes -R 80:127.0.0.1:{0} nokey@localhost.run",
-                            _localPort),
-                        CreateNoWindow = true,
-                        UseShellExecute = false,
-                        RedirectStandardOutput = true,
-                        RedirectStandardError = true
-                    };
-
-                    _tunnelProcess = new Process { StartInfo = psi };
-                    _tunnelProcess.OutputDataReceived += (s, e) => HandleOpenSshOutput(e.Data, gen);
-                    _tunnelProcess.ErrorDataReceived += (s, e) => HandleOpenSshOutput(e.Data, gen);
-                    _tunnelProcess.EnableRaisingEvents = true;
-                    _tunnelProcess.Exited += (s, e) =>
-                    {
-                        bool hadUrl;
-                        if (!HandleTunnelExit(gen, out hadUrl)) return;
-
-                        if (hadUrl)
-                        {
-                            Log("OpenSSH tunnel disconnected. Reconnecting in 3s...");
-                            ScheduleRestart(3000, gen);
-                        }
-                        else
-                        {
-                            Log("localhost.run did not connect. Retrying in 15s...");
-                            ScheduleRestart(15000, gen);
-                        }
-                    };
-
-                    _tunnelProcess.Start();
-                    RecordOwnedProcess(_tunnelProcess);
-                    _tunnelProcess.BeginOutputReadLine();
-                    _tunnelProcess.BeginErrorReadLine();
-
-                    // A hostname may need time to become reachable through the provider.
-                    ThreadPool.QueueUserWorkItem(_ =>
-                    {
-                        Thread.Sleep(35000);
-                        lock (_lock)
-                        {
-                            if (_disposed || _isSwitchingToFallback || Volatile.Read(ref _generation) != gen) return;
-                            if (!string.IsNullOrEmpty(_liveTunnelUrl)) return;
-                            Log("localhost.run did not become publicly reachable within 35s. Retrying in 15s...");
-                            int nextGen = Interlocked.Increment(ref _generation);
-                            StopProcessOnly();
-                            ScheduleRestart(15000, nextGen);
-                        }
-                    });
-                }
-                catch (Exception ex)
-                {
-                    Log("Failed to start OpenSSH tunnel: " + ex.Message + ". Retrying in 15s...");
-                    ScheduleRestart(15000, gen);
-                }
-            }
-        }
-
-        private void HandleOpenSshOutput(string line, int gen)
-        {
-            if (string.IsNullOrEmpty(line) || Volatile.Read(ref _generation) != gen) return;
-            AppendTunnelLog("[SSH-LHR] " + line);
-
-            if (LocalhostRunThrottleRegex.IsMatch(line) && Interlocked.Exchange(ref _throttleSwitchGen, gen) != gen)
-            {
-                Log("localhost.run is throttling this tunnel (free-tier limit); uploads will be slow until Cloudflare is back.");
+                ScheduleCloudflareRetryLocked(gen, "cloudflared.exe unavailable (download failed or offline).", false, 0);
                 return;
             }
 
-            Match match = SshUrlRegex.Match(line);
-            if (match.Success) QueueTunnelCandidate(match.Value, gen);
-        }
-
-        private static int FindFreeLocalPort()
-        {
-            var listener = new System.Net.Sockets.TcpListener(IPAddress.Loopback, 0);
-            listener.Start();
-            try { return ((IPEndPoint)listener.LocalEndpoint).Port; }
-            finally { listener.Stop(); }
-        }
-
-        private string FindOpenSshExecutable()
-        {
-            string systemSsh = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "OpenSSH", "ssh.exe");
-            if (File.Exists(systemSsh)) return systemSsh;
-
-            string winDir = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
-            string sysNativeSsh = Path.Combine(winDir, "sysnative", "OpenSSH", "ssh.exe");
-            if (File.Exists(sysNativeSsh)) return sysNativeSsh;
-
-            string sys32Ssh = Path.Combine(winDir, "System32", "OpenSSH", "ssh.exe");
-            if (File.Exists(sys32Ssh)) return sys32Ssh;
-
-            return "ssh.exe";
-        }
-
-        private string EnsureCloudflared()
-        {
-            string binDir = Path.Combine(_rootDir, "bin");
-            if (!Directory.Exists(binDir)) Directory.CreateDirectory(binDir);
-
-            string exePath = Path.Combine(binDir, "cloudflared.exe");
-            if (!File.Exists(exePath))
+            try
             {
-                string altExe = Path.Combine(_rootDir, "cloudflared.exe");
-                if (File.Exists(altExe)) return altExe;
+                bool viaRelay = _quickViaRelay;
+                string proto = _quickUseQuic ? "quic" : "http2";
+                int metricsPort = FindFreeLocalPort();
+                _metricsPort = metricsPort;
+                _modeLabel = viaRelay
+                    ? "Cloudflare Quick Tunnel (Relay Sign-Up)"
+                    : "Cloudflare Quick Tunnel (Development)";
 
-                Log("Cloudflared binary missing. Downloading official Cloudflare Tunnel engine...");
-                try
+                Log(viaRelay
+                    ? "Starting Cloudflare Quick Tunnel via PrintAway relay (" + proto + ") -> http://127.0.0.1:" + _localPort + "..."
+                    : "Starting Cloudflare Quick Tunnel (" + proto + ") -> http://127.0.0.1:" + _localPort + "...");
+
+                string args = string.Format(
+                    CultureInfo.InvariantCulture,
+                    "tunnel --no-autoupdate --protocol {0} --edge-ip-version 4 --retries 8 --grace-period 10s --metrics 127.0.0.1:{1} --url http://127.0.0.1:{2}",
+                    proto, metricsPort, _localPort);
+                if (viaRelay)
                 {
-                    ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12 | SecurityProtocolType.Tls11 | SecurityProtocolType.Tls;
-                    using (var client = new WebClient())
-                    {
-                        client.DownloadFile("https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-windows-amd64.exe", exePath);
-                    }
+                    args += " --quick-service " + QuickTunnelRelayUrl;
                 }
-                catch (Exception ex)
+
+                var psi = new ProcessStartInfo
                 {
-                    Log("Warning: Could not download cloudflared.exe: " + ex.Message);
-                    return null;
-                }
+                    FileName = exePath,
+                    Arguments = args,
+                    CreateNoWindow = true,
+                    UseShellExecute = false,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true,
+                    WorkingDirectory = Path.GetDirectoryName(exePath)
+                };
+
+                var proc = new Process { StartInfo = psi, EnableRaisingEvents = true };
+                proc.OutputDataReceived += (s, e) => HandleQuickTunnelOutput(e.Data, gen);
+                proc.ErrorDataReceived += (s, e) => HandleQuickTunnelOutput(e.Data, gen);
+                proc.Exited += (s, e) => HandleProcessExited(gen, "Cloudflare Quick Tunnel process exited");
+
+                proc.Start();
+                _tunnelProcess = proc;
+                RecordOwnedProcess(proc);
+                try { _processId = proc.Id; } catch { _processId = null; }
+                proc.BeginOutputReadLine();
+                proc.BeginErrorReadLine();
+
+                StartStartupGuardLocked(gen, 45000, "Cloudflare Quick Tunnel timed out waiting for URL & edge readiness");
+                FireStateChangedLocked();
             }
-            return File.Exists(exePath) ? exePath : null;
+            catch (Exception ex)
+            {
+                ScheduleCloudflareRetryLocked(gen, "Failed to launch cloudflared.exe: " + ex.Message, false, 0);
+            }
         }
 
-        public void Restart()
+        private void HandleQuickTunnelOutput(string line, int gen)
         {
+            if (string.IsNullOrEmpty(line)) return;
+            AppendTunnelLog("[CF-Quick] " + line);
+
+            string candidateToVerify = null;
+            string capturedLogUrl = null;
             lock (_lock)
             {
-                Log("Restarting tunnel connection...");
-                _cloudflareCooldownUntilUtc = DateTime.MinValue;
-                Start();
+                if (_disposed || _generation != gen) return;
+
+                int retryAfterSec;
+                if (IsCloudflareRateLimit(line, out retryAfterSec))
+                {
+                    ScheduleCloudflareRetryLocked(gen, "Cloudflare Quick Tunnel rate-limited (HTTP 429)", true, retryAfterSec);
+                    return;
+                }
+
+                string errSummary = ExtractStderrSummary(line);
+                if (!string.IsNullOrEmpty(errSummary))
+                {
+                    _lastStderrError = errSummary;
+                    _lastStderrErrorGen = gen;
+                }
+
+                var match = CloudflareUrlRegex.Match(line);
+                if (match.Success)
+                {
+                    string captured = match.Value.Trim().TrimEnd('/');
+                    if (!IsValidPublicTunnelUrl(captured)) return;
+
+                    if (!string.Equals(_publicUrl, captured, StringComparison.OrdinalIgnoreCase) &&
+                        !string.Equals(_pendingCandidateUrl, captured, StringComparison.OrdinalIgnoreCase))
+                    {
+                        _pendingCandidateUrl = captured;
+                        capturedLogUrl = captured;
+                        if (_edgeRegisteredGen == gen && _verificationStartedGen != gen)
+                        {
+                            _verificationStartedGen = gen;
+                            candidateToVerify = captured;
+                        }
+                    }
+                }
+
+                if (line.IndexOf("Registered tunnel connection", StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    _edgeRegisteredGen = gen;
+                    if (!string.IsNullOrEmpty(_pendingCandidateUrl) && _verificationStartedGen != gen)
+                    {
+                        _verificationStartedGen = gen;
+                        candidateToVerify = _pendingCandidateUrl;
+                    }
+                }
+            }
+
+            if (!string.IsNullOrEmpty(capturedLogUrl))
+            {
+                Log("Cloudflare issued URL " + capturedLogUrl + " — waiting for edge registration before endpoint verification...");
+            }
+            if (!string.IsNullOrEmpty(candidateToVerify))
+            {
+                Log("Cloudflare edge registered — verifying availability (" + candidateToVerify + ")...");
+                // Initial delay avoids querying Windows DNS before Cloudflare propagates trycloudflare.com
+                StartEndpointVerificationAsync(candidateToVerify, gen, 3500, true);
             }
         }
 
-        private void ScheduleRestart(int delayMs, int expectedGen)
+        private void StartEndpointVerificationAsync(string url, int gen, int initialDelayMs, bool allowLocalEdgeFallback)
         {
             ThreadPool.QueueUserWorkItem(_ =>
             {
-                Thread.Sleep(delayMs);
+                if (initialDelayMs > 0) Thread.Sleep(initialDelayMs);
+
+                // Query Cloudflare DoH first so Windows DNS doesn't negatively cache NXDOMAIN
+                WaitForCloudflareDnsReady(url, gen, 12000);
+
+                string lastErr = "Endpoint verification failed";
+                bool verified = false;
+                bool publicReached = false;
+                int readyConnections = 0;
+
+                for (int attempt = 1; attempt <= 5; attempt++)
+                {
+                    int metricsPort;
+                    lock (_lock)
+                    {
+                        if (_disposed || _generation != gen) return;
+                        metricsPort = _metricsPort;
+                    }
+
+                    if (ProbePublicTunnel(url, out lastErr, 8000))
+                    {
+                        verified = true;
+                        publicReached = true;
+                        break;
+                    }
+
+                    if (metricsPort > 0 && ProbeCloudflaredReady(metricsPort, out readyConnections) && readyConnections > 0)
+                    {
+                        if (allowLocalEdgeFallback && attempt >= 3)
+                        {
+                            // Some shop networks block *.trycloudflare.com DNS/HTTP for the station PC
+                            // while cloudflared's edge connection is healthy and customers on mobile data work fine.
+                            verified = true;
+                            break;
+                        }
+                    }
+
+                    if (attempt < 5) Thread.Sleep(3000);
+                }
+
+                if (!verified && allowLocalEdgeFallback)
+                {
+                    int metricsPort;
+                    lock (_lock)
+                    {
+                        if (_disposed || _generation != gen) return;
+                        metricsPort = _metricsPort;
+                    }
+                    if (metricsPort > 0 && ProbeCloudflaredReady(metricsPort, out readyConnections) && readyConnections > 0)
+                    {
+                        verified = true;
+                    }
+                }
+
+                bool notifyCaptured = false;
+                bool viaRelaySnap = false;
+                int? pidSnap = null;
                 lock (_lock)
                 {
-                    if (_disposed || _generation != expectedGen) return;
-                    Start();
+                    if (_disposed || _generation != gen) return;
+
+                    if (verified)
+                    {
+                        CancelStartupGuardLocked();
+                        _publicUrl = url;
+                        _pendingCandidateUrl = null;
+                        _publicProbeEverOk = publicReached;
+                        _lastEdgeConnections = readyConnections;
+                        _lastSuccessfulHealthCheckUtc = DateTime.UtcNow;
+                        _lastFailureReason = null;
+                        _retryCount = 0;
+                        _rateLimitHits = 0;
+                        _consecutiveHealthFailures = 0;
+                        _nextRetryUtc = null;
+                        _quickRouteTriedAlternate = false;
+                        TransitionStateLocked(TunnelState.CONNECTED);
+                        viaRelaySnap = _quickViaRelay;
+                        pidSnap = _processId;
+                        notifyCaptured = true;
+                    }
+                    else
+                    {
+                        _pendingCandidateUrl = null;
+                        ScheduleCloudflareRetryLocked(gen, "Cloudflare URL unreachable during verification: " + lastErr, false, 0);
+                    }
+                }
+
+                if (notifyCaptured)
+                {
+                    Log("⚡ Cloudflare Tunnel verified & CONNECTED: " + url +
+                        (publicReached ? "" : " (via edge /ready; shop PC blocks direct lookup)") +
+                        (viaRelaySnap ? " [Relay Sign-Up]" : "") +
+                        " (PID " + (pidSnap.HasValue ? pidSnap.Value.ToString(CultureInfo.InvariantCulture) : "n/a") + ")");
+                    PublishToRegistry(url, true);
+                    FireCaptured(url);
                 }
             });
         }
 
-        private void StartBroadcastTimer()
+        private void HandleProcessExited(int gen, string reason)
+        {
+            bool shouldNotifyClear = false;
+            lock (_lock)
+            {
+                if (_disposed || _generation != gen) return;
+                int? oldPid = _processId;
+                _tunnelProcess = null;
+                _processId = null;
+                bool hadUrl = !string.IsNullOrEmpty(_publicUrl);
+                _publicUrl = null;
+                _pendingCandidateUrl = null;
+                shouldNotifyClear = hadUrl;
+                string detail = (_lastStderrErrorGen == gen && !string.IsNullOrWhiteSpace(_lastStderrError))
+                    ? (_lastStderrError + (oldPid.HasValue ? " (PID " + oldPid.Value + ")" : ""))
+                    : (reason + (oldPid.HasValue ? " (PID " + oldPid.Value + ")" : ""));
+                ScheduleCloudflareRetryLocked(gen, detail, false, 0);
+            }
+
+            if (shouldNotifyClear)
+            {
+                FireCaptured("");
+            }
+        }
+
+        private void StartStartupGuardLocked(int gen, int timeoutMs, string timeoutReason)
+        {
+            CancelStartupGuardLocked();
+            _startupGuardTimer = new Timer(_ =>
+            {
+                lock (_lock)
+                {
+                    if (_disposed || _generation != gen) return;
+                    if (_state == TunnelState.CONNECTING || _state == TunnelState.RECONNECTING)
+                    {
+                        if (string.IsNullOrEmpty(_publicUrl))
+                        {
+                            ScheduleCloudflareRetryLocked(gen, timeoutReason, false, 0);
+                        }
+                    }
+                }
+            }, null, timeoutMs, Timeout.Infinite);
+        }
+
+        private void CancelStartupGuardLocked()
+        {
+            if (_startupGuardTimer != null)
+            {
+                try { _startupGuardTimer.Dispose(); } catch { }
+                _startupGuardTimer = null;
+            }
+        }
+
+        private void CancelRetryTimerLocked()
+        {
+            if (_retryTimer != null)
+            {
+                try { _retryTimer.Dispose(); } catch { }
+                _retryTimer = null;
+            }
+        }
+
+        private void ScheduleCloudflareRetryLocked(int expectedGen, string failureReason, bool isRateLimit, int retryAfterSeconds)
+        {
+            if (_disposed || _generation != expectedGen) return;
+
+            bool hadUrl = !string.IsNullOrEmpty(_publicUrl);
+            int scheduledGen = Interlocked.Increment(ref _generation);
+            CancelStartupGuardLocked();
+            CancelRetryTimerLocked();
+            StopOwnedProcessOnlyLocked();
+
+            _publicUrl = null;
+            _pendingCandidateUrl = null;
+            _edgeRegisteredGen = 0;
+            _verificationStartedGen = 0;
+            _metricsPort = 0;
+            _lastStderrError = null;
+            _lastStderrErrorGen = 0;
+            _processId = null;
+            _usingWindowsService = false;
+            _lastFailureReason = failureReason;
+            _retryCount++;
+
+            int delayMs;
+            TunnelState nextState;
+            string routeNote = "Cloudflare-only, no third-party fallback";
+
+            if (isRateLimit)
+            {
+                _rateLimitHits++;
+                if (retryAfterSeconds > 0)
+                {
+                    delayMs = retryAfterSeconds * 1000;
+                }
+                else
+                {
+                    int[] quickCooldownSecs = new[] { 35, 75, 150, 300 };
+                    int baseSec = quickCooldownSecs[Math.Min(_rateLimitHits - 1, quickCooldownSecs.Length - 1)];
+                    double jitter = 0.85 + (_rng.NextDouble() * 0.30);
+                    delayMs = (int)Math.Round(baseSec * 1000.0 * jitter);
+                }
+                _cooldownUntilUtc = DateTime.UtcNow.AddMilliseconds(delayMs);
+                nextState = TunnelState.COOLDOWN;
+            }
+            else if (_currentMode == "development_quick" && !_quickRouteTriedAlternate)
+            {
+                // Immediate Cloudflare-internal fallback: flip direct api.trycloudflare.com <-> PrintAway Vercel relay
+                _quickRouteTriedAlternate = true;
+                _quickViaRelay = !_quickViaRelay;
+                delayMs = 1500;
+                nextState = TunnelState.RECONNECTING;
+                routeNote = _quickViaRelay
+                    ? "switching Cloudflare sign-up to PrintAway relay"
+                    : "switching Cloudflare sign-up to direct trycloudflare.com";
+            }
+            else
+            {
+                if (_currentMode == "development_quick")
+                {
+                    // Alternate transport protocol (http2 <-> quic) across exponential backoff attempts
+                    _quickRouteTriedAlternate = false;
+                    _quickViaRelay = !_quickViaRelay;
+                    _quickUseQuic = !_quickUseQuic;
+                    routeNote = "Cloudflare backoff (" + (_quickUseQuic ? "quic" : "http2") +
+                        (_quickViaRelay ? ", relay" : ", direct") + ")";
+                }
+
+                delayMs = ComputeBackoffWithJitterMs(_retryCount, 3000, 120000);
+                bool netUp = true;
+                try { netUp = NetworkInterface.GetIsNetworkAvailable(); } catch { }
+                nextState = (!netUp || _retryCount >= 3) ? TunnelState.OFFLINE : TunnelState.RECONNECTING;
+            }
+
+            _nextRetryUtc = DateTime.UtcNow.AddMilliseconds(delayMs);
+            TransitionStateLocked(nextState);
+
+            string logMsg = string.Format(
+                CultureInfo.InvariantCulture,
+                "{0} | Reason: {1} | Retry #{2} scheduled in {3:F1}s ({4}).",
+                FormatDisplayStatus(nextState),
+                failureReason,
+                _retryCount,
+                delayMs / 1000.0,
+                routeNote);
+            bool tipRateLimit = isRateLimit && _currentMode == "development_quick" && _rateLimitHits <= 2;
+
+            ThreadPool.QueueUserWorkItem(_ =>
+            {
+                if (hadUrl) FireCaptured("");
+                Log(logMsg);
+                if (tipRateLimit)
+                {
+                    Log("Tip: Add a free Cloudflare Named Tunnel token in Tunnel Config for permanent zero-429 uptime.");
+                }
+            });
+
+            _retryTimer = new Timer(_ =>
+            {
+                lock (_lock)
+                {
+                    if (_disposed || _generation != scheduledGen) return;
+                    if (_state == TunnelState.COOLDOWN && DateTime.UtcNow < _cooldownUntilUtc)
+                    {
+                        int remMs = (int)Math.Max(1000, (_cooldownUntilUtc - DateTime.UtcNow).TotalMilliseconds);
+                        _retryTimer.Change(remMs, Timeout.Infinite);
+                        return;
+                    }
+                    BeginConnectLocked(TunnelState.RECONNECTING);
+                }
+            }, null, delayMs, Timeout.Infinite);
+        }
+
+        private void StartBroadcastTimerLocked()
         {
             if (_broadcastTimer != null) return;
             // Fast 2-minute Supabase heartbeat keeps station green; ntfy repinged on URL change or every 12 mins
             _broadcastTimer = new Timer(_ =>
             {
-                string url = _liveTunnelUrl;
+                string url = null;
+                lock (_lock)
+                {
+                    if (!_disposed && (_state == TunnelState.CONNECTED || _state == TunnelState.DEGRADED))
+                    {
+                        url = _publicUrl;
+                    }
+                }
                 if (IsValidPublicTunnelUrl(url))
                 {
                     bool sendNtfy = !string.Equals(_lastNtfyPublishedUrl, url, StringComparison.OrdinalIgnoreCase) ||
@@ -651,88 +1239,202 @@ namespace PrintAway.Tunnel
             }, null, TimeSpan.FromMinutes(2), TimeSpan.FromMinutes(2));
         }
 
-        private void StartWatchdogTimer()
+        private void StartWatchdogTimerLocked()
         {
             if (_watchdogTimer != null) return;
-            _watchdogTimer = new Timer(_ => RunWatchdogCheck(), null, TimeSpan.FromSeconds(15), TimeSpan.FromSeconds(15));
+            _watchdogTimer = new Timer(_ => RunWatchdogCheck(), null, TimeSpan.FromSeconds(25), TimeSpan.FromSeconds(25));
         }
 
-        private void QueueTunnelCandidate(string url, int gen, bool quick = false, bool viaRelay = false)
+        public void RunWatchdogCheck()
         {
-            if (!IsValidPublicTunnelUrl(url)) return;
-            url = url.Trim().TrimEnd('/');
-            lock (_lock)
-            {
-                if (_disposed || _generation != gen || (_tunnelProcess != null && _tunnelProcess.HasExited)) return;
-                if (string.Equals(url, _candidateTunnelUrl, StringComparison.OrdinalIgnoreCase) ||
-                    string.Equals(url, _liveTunnelUrl, StringComparison.OrdinalIgnoreCase)) return;
-                ClearTunnelUrl("Verifying tunnel");
-                _candidateTunnelUrl = url;
-                _quickAwaitingEdge = quick;
-                _candidateViaRelay = viaRelay;
-            }
-            ThreadPool.QueueUserWorkItem(_ => RunWatchdogCheck());
-        }
-
-        private void VerifyTunnelCandidate(int gen)
-        {
-            string url, shopId;
-            bool quick;
+            int probeGen;
+            string probeUrl;
+            bool usingService;
             int metricsPort;
+            bool publicProbeEverOk;
+            Process procRef;
+
             lock (_lock)
             {
-                if (_disposed || gen != _generation || _candidateTunnelUrl == null) return;
-                url = _candidateTunnelUrl;
-                shopId = _shopId;
-                quick = _quickAwaitingEdge;
+                if (_disposed || _probeInFlight) return;
+                if (_state != TunnelState.CONNECTED && _state != TunnelState.DEGRADED) return;
+                if (!IsValidPublicTunnelUrl(_publicUrl)) return;
+
+                _probeInFlight = true;
+                probeGen = _generation;
+                probeUrl = _publicUrl;
+                usingService = _usingWindowsService;
                 metricsPort = _metricsPort;
+                publicProbeEverOk = _publicProbeEverOk;
+                procRef = _tunnelProcess;
             }
-            int readyConnections;
-            string error = "cloudflared has not registered an edge connection yet";
-            // Quick Tunnel hostnames can be unreachable from a shop's own network even when its connector is healthy.
-            bool healthy = quick ? ProbeCloudflaredReady(metricsPort, out readyConnections) : ProbePublicTunnel(url, out error);
-            lock (_lock)
+
+            try
             {
-                if (_disposed || _generation != gen || _candidateTunnelUrl != url || _shopId != shopId) return;
-                if (!healthy)
+                if (!ProbeLocalServer()) return;
+
+                if (!usingService && procRef != null)
                 {
-                    Log("Tunnel readiness check: " + error);
+                    bool exited = false;
+                    try { exited = procRef.HasExited; } catch { exited = true; }
+                    if (exited)
+                    {
+                        HandleProcessExited(probeGen, "Watchdog detected terminated cloudflared.exe process");
+                        return;
+                    }
+                }
+
+                string err = null;
+                int edgeConnections = 0;
+                bool edgeReady = metricsPort > 0 && ProbeCloudflaredReady(metricsPort, out edgeConnections);
+                bool publicOk = ProbePublicTunnel(probeUrl, out err, 12000);
+
+                if (publicOk || (!publicProbeEverOk && edgeReady && edgeConnections > 0))
+                {
+                    UpdateHealthSignals(probeGen, probeUrl, publicOk, edgeConnections);
+                    ApplyHealthCheckResult(probeGen, probeUrl, true, null);
                     return;
                 }
-                if (quick)
+
+                // Mark DEGRADED first — do NOT tear down a working tunnel on a single transient blip
+                UpdateHealthSignals(probeGen, probeUrl, publicOk, edgeConnections);
+                ApplyHealthCheckResult(probeGen, probeUrl, false, err);
+
+                // Short debounce re-check so temporary jitter recovers cleanly
+                Thread.Sleep(4000);
+                lock (_lock)
                 {
-                    _quickViaRelay = _candidateViaRelay;
-                    _activeProviderName = _quickViaRelay ? "Cloudflare Tunnel (relay sign-up)" : "Cloudflare Tunnel";
+                    if (_disposed || _generation != probeGen || !string.Equals(_publicUrl, probeUrl, StringComparison.OrdinalIgnoreCase))
+                        return;
                 }
-                _candidateTunnelUrl = null;
-                _liveTunnelUrl = url;
-                _healthStatus = "Live";
-                _lastHealthOkUtc = DateTime.UtcNow;
-                Log(_activeProviderName + " live: " + url);
-                FireCaptured(url);
+
+                edgeReady = metricsPort > 0 && ProbeCloudflaredReady(metricsPort, out edgeConnections);
+                publicOk = ProbePublicTunnel(probeUrl, out err, 12000);
+                UpdateHealthSignals(probeGen, probeUrl, publicOk, edgeConnections);
+
+                if (publicOk || (!publicProbeEverOk && edgeReady && edgeConnections > 0))
+                {
+                    ApplyHealthCheckResult(probeGen, probeUrl, true, null);
+                    return;
+                }
+
+                string reason = !edgeReady && metricsPort > 0
+                    ? "cloudflared edge /ready=503 & public probe failed (" + err + ")"
+                    : err;
+                ApplyHealthCheckResult(probeGen, probeUrl, false, reason);
             }
-            PublishToRegistry(url, true);
+            catch { }
+            finally
+            {
+                lock (_lock) { _probeInFlight = false; }
+            }
         }
 
-        private void ClearTunnelUrl(string status)
-        {
-            bool wasLive = _liveTunnelUrl != null;
-            _candidateTunnelUrl = null;
-            _liveTunnelUrl = null;
-            _lastHealthOkUtc = null;
-            _healthStatus = status;
-            if (wasLive) FireCaptured("");
-        }
-
-        private bool HandleTunnelExit(int gen, out bool hadUrl)
+        private void UpdateHealthSignals(int probeGen, string probeUrl, bool publicOk, int edgeConnections)
         {
             lock (_lock)
             {
-                hadUrl = _liveTunnelUrl != null;
-                if (_disposed || _isSwitchingToFallback || _generation != gen) return false;
-                ClearTunnelUrl("Reconnecting");
-                return true;
+                if (_disposed || _generation != probeGen) return;
+                if (!string.Equals(probeUrl ?? "", _publicUrl ?? "", StringComparison.OrdinalIgnoreCase)) return;
+                if (publicOk) _publicProbeEverOk = true;
+                _lastEdgeConnections = edgeConnections;
             }
+        }
+
+        /// <summary>
+        /// Applies a health-check result strictly guarded by (probeGen, probeUrl).
+        /// Any stale event from an older generation or previous URL is completely discarded.
+        /// Tolerates transient blips (marking DEGRADED) and gives extra tolerance when cloudflared
+        /// still holds live edge connections.
+        /// </summary>
+        public bool ApplyHealthCheckResult(int probeGen, string probeUrl, bool healthy, string failureReason)
+        {
+            bool shouldClear = false;
+            string logMessage = null;
+
+            lock (_lock)
+            {
+                if (_disposed) return false;
+                if (probeGen != _generation) return false;
+                if (!string.Equals(probeUrl ?? "", _publicUrl ?? "", StringComparison.OrdinalIgnoreCase)) return false;
+                if (_state != TunnelState.CONNECTED && _state != TunnelState.DEGRADED) return false;
+
+                if (healthy)
+                {
+                    bool wasDegraded = _state == TunnelState.DEGRADED;
+                    _consecutiveHealthFailures = 0;
+                    _lastSuccessfulHealthCheckUtc = DateTime.UtcNow;
+                    _lastFailureReason = null;
+                    if (wasDegraded)
+                    {
+                        TransitionStateLocked(TunnelState.CONNECTED);
+                        logMessage = "Cloudflare Tunnel recovered cleanly without restart (" + probeUrl + ").";
+                    }
+                    else
+                    {
+                        FireStateChangedLocked();
+                    }
+                }
+                else
+                {
+                    _consecutiveHealthFailures++;
+                    _lastFailureReason = string.IsNullOrWhiteSpace(failureReason) ? "Health check failed" : failureReason;
+                    int failureThreshold = _lastEdgeConnections > 0 ? 4 : 3;
+
+                    if (_consecutiveHealthFailures < failureThreshold)
+                    {
+                        TransitionStateLocked(TunnelState.DEGRADED);
+                        logMessage = string.Format(
+                            CultureInfo.InvariantCulture,
+                            "Cloudflare health probe warning ({0}/{1}, edgeConns={2}): {3}. Keeping tunnel alive while verifying...",
+                            _consecutiveHealthFailures, failureThreshold, _lastEdgeConnections, _lastFailureReason);
+                    }
+                    else
+                    {
+                        logMessage = "Cloudflare endpoint confirmed unreachable (" + _lastFailureReason + "). Reconnecting via Cloudflare...";
+                        shouldClear = true;
+                        ScheduleCloudflareRetryLocked(probeGen, "Health check failed: " + _lastFailureReason, false, 0);
+                    }
+                }
+            }
+
+            if (!string.IsNullOrEmpty(logMessage)) Log(logMessage);
+            if (shouldClear) FireCaptured("");
+            return true;
+        }
+
+        /// <summary>
+        /// Deterministic test hooks used by --self-test to verify rate-limit COOLDOWN,
+        /// stale health-check rejection, and temporary degradation recovery without mutating production config.
+        /// </summary>
+        public void InjectStateForSelfTest(TunnelState state, string publicUrl, int? fakePid)
+        {
+            lock (_lock)
+            {
+                CancelRetryTimerLocked();
+                CancelStartupGuardLocked();
+                Interlocked.Increment(ref _generation);
+                _publicUrl = publicUrl;
+                _processId = fakePid;
+                _consecutiveHealthFailures = 0;
+                _lastEdgeConnections = 0;
+                _lastFailureReason = null;
+                _lastStderrError = null;
+                _lastStderrErrorGen = 0;
+                _retryCount = 0;
+                _rateLimitHits = 0;
+                _nextRetryUtc = null;
+                _cooldownUntilUtc = DateTime.MinValue;
+                if (state == TunnelState.CONNECTED) _lastSuccessfulHealthCheckUtc = DateTime.UtcNow;
+                TransitionStateLocked(state);
+            }
+        }
+
+        public void SimulateRateLimitForSelfTest(string cloudflareLogLine)
+        {
+            int gen;
+            lock (_lock) { gen = _generation; }
+            HandleQuickTunnelOutput(cloudflareLogLine, gen);
         }
 
         public bool RunManualProbe(out string detail)
@@ -743,46 +1445,176 @@ namespace PrintAway.Tunnel
                 detail = "Local PrintAway HTTP server (127.0.0.1:" + _localPort + ") is not responding.";
                 return false;
             }
-            string url = _liveTunnelUrl;
+            TunnelStatusSnapshot snap = GetStatusSnapshot();
+            string url = snap.PublicUrl;
             if (!IsValidPublicTunnelUrl(url))
             {
-                detail = "No active public tunnel URL yet. Provider: " + (_activeProviderName ?? "Unknown");
+                detail = "No active public Cloudflare tunnel URL yet. State: " + snap.DisplayStatus + " (" + snap.ModeLabel + ")";
                 return false;
             }
             string err;
-            if (ProbePublicTunnel(url, out err))
+            if (ProbePublicTunnel(url, out err, 8000))
             {
-                _lastHealthOkUtc = DateTime.UtcNow;
-                _healthStatus = "Live";
-                detail = "Tunnel Healthy (" + (_activeProviderName ?? "Active") + ") -> " + url;
+                lock (_lock)
+                {
+                    if (string.Equals(_publicUrl, url, StringComparison.OrdinalIgnoreCase))
+                    {
+                        _publicProbeEverOk = true;
+                        _lastSuccessfulHealthCheckUtc = DateTime.UtcNow;
+                        _consecutiveHealthFailures = 0;
+                        _lastFailureReason = null;
+                        if (_state == TunnelState.DEGRADED) TransitionStateLocked(TunnelState.CONNECTED);
+                    }
+                }
+                detail = "Tunnel Healthy (" + snap.ModeLabel + ") -> " + url;
                 return true;
             }
             int edgeConnections;
-            if (_metricsPort > 0 && ProbeCloudflaredReady(_metricsPort, out edgeConnections))
+            int metricsPort;
+            lock (_lock) { metricsPort = _metricsPort; }
+            if (metricsPort > 0 && ProbeCloudflaredReady(metricsPort, out edgeConnections) && edgeConnections > 0)
             {
-                _lastHealthOkUtc = DateTime.UtcNow;
-                _healthStatus = "Live";
+                lock (_lock)
+                {
+                    if (string.Equals(_publicUrl, url, StringComparison.OrdinalIgnoreCase))
+                    {
+                        _lastEdgeConnections = edgeConnections;
+                        _lastSuccessfulHealthCheckUtc = DateTime.UtcNow;
+                        if (_state == TunnelState.DEGRADED) TransitionStateLocked(TunnelState.CONNECTED);
+                    }
+                }
                 detail = "Cloudflare tunnel connected (" + edgeConnections.ToString(CultureInfo.InvariantCulture) +
-                         " edge connections) -> " + url + "\n\nThis PC could not open the link itself (" + err +
-                         "). Some networks block *.trycloudflare.com for the shop PC only; test the link from a phone on mobile data.";
+                         " edge connections) -> " + url + "\n\nThis PC could not open the link directly (" + err +
+                         "). Some shop networks block *.trycloudflare.com locally; test the customer QR from a phone on mobile data.";
                 return true;
             }
             detail = "Public probe failed for " + url + ": " + err;
             return false;
         }
 
-        private void ResetCloudflareHealth()
+        private static int FindFreeLocalPort()
         {
-            _edgeFailures = 0;
-            _publicFailures = 0;
-            _publicProbeEverOk = false;
+            var listener = new System.Net.Sockets.TcpListener(IPAddress.Loopback, 0);
+            listener.Start();
+            try { return ((IPEndPoint)listener.LocalEndpoint).Port; }
+            finally { listener.Stop(); }
         }
 
-        // cloudflared's metrics server answers /ready with 200 and {"readyConnections":N} while at
-        // least one edge connection is up, and 503 while it is reconnecting.
+        public static bool TryDetectRunningCloudflaredService(out int? servicePid)
+        {
+            servicePid = null;
+            try
+            {
+                var psi = new ProcessStartInfo
+                {
+                    FileName = "sc.exe",
+                    Arguments = "queryex cloudflared",
+                    CreateNoWindow = true,
+                    UseShellExecute = false,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true
+                };
+                using (var p = Process.Start(psi))
+                {
+                    string output = p.StandardOutput.ReadToEnd();
+                    p.WaitForExit(3000);
+                    if (p.ExitCode == 0 && output.IndexOf("RUNNING", StringComparison.OrdinalIgnoreCase) >= 0)
+                    {
+                        var m = ServicePidRegex.Match(output);
+                        int pidVal;
+                        if (m.Success && int.TryParse(m.Groups[1].Value, out pidVal) && pidVal > 0)
+                        {
+                            servicePid = pidVal;
+                        }
+                        return true;
+                    }
+                }
+            }
+            catch { }
+            return false;
+        }
+
+        public bool InstallCloudflareWindowsService(string token, out string message)
+        {
+            message = null;
+            string cleanToken = (token ?? "").Trim();
+            if (string.IsNullOrWhiteSpace(cleanToken))
+            {
+                message = "A Cloudflare Named Tunnel token is required to install the Windows service.";
+                return false;
+            }
+            string exePath = EnsureCloudflared();
+            if (string.IsNullOrEmpty(exePath))
+            {
+                message = "cloudflared.exe is not available.";
+                return false;
+            }
+            try
+            {
+                var psi = new ProcessStartInfo
+                {
+                    FileName = exePath,
+                    Arguments = "service install " + cleanToken,
+                    CreateNoWindow = true,
+                    UseShellExecute = false,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true
+                };
+                using (var p = Process.Start(psi))
+                {
+                    string stdout = p.StandardOutput.ReadToEnd();
+                    string stderr = p.StandardError.ReadToEnd();
+                    p.WaitForExit(15000);
+                    if (p.ExitCode == 0)
+                    {
+                        message = "Cloudflare Windows Service installed successfully.";
+                        return true;
+                    }
+                    message = string.IsNullOrWhiteSpace(stderr) ? stdout : stderr;
+                    return false;
+                }
+            }
+            catch (Exception ex)
+            {
+                message = "Service install requires Administrator privileges: " + ex.Message;
+                return false;
+            }
+        }
+
+        private string EnsureCloudflared()
+        {
+            string binDir = Path.Combine(_rootDir, "bin");
+            if (!Directory.Exists(binDir)) Directory.CreateDirectory(binDir);
+
+            string exePath = Path.Combine(binDir, "cloudflared.exe");
+            if (File.Exists(exePath)) return exePath;
+
+            string altExe = Path.Combine(_rootDir, "cloudflared.exe");
+            if (File.Exists(altExe)) return altExe;
+
+            Log("Cloudflared binary missing. Downloading official Cloudflare Tunnel engine...");
+            try
+            {
+                ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12 | SecurityProtocolType.Tls11 | SecurityProtocolType.Tls;
+                using (var client = new WebClient())
+                {
+                    client.Headers.Add("User-Agent", "PrintAway-CloudflareSupervisor");
+                    client.DownloadFile("https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-windows-amd64.exe", exePath);
+                }
+                Log("Downloaded cloudflared.exe successfully.");
+                return File.Exists(exePath) ? exePath : null;
+            }
+            catch (Exception ex)
+            {
+                Log("Warning: Could not download cloudflared.exe: " + ex.Message);
+                return null;
+            }
+        }
+
         private static bool ProbeCloudflaredReady(int metricsPort, out int readyConnections)
         {
             readyConnections = 0;
+            if (metricsPort <= 0) return false;
             try
             {
                 var req = (HttpWebRequest)WebRequest.Create("http://127.0.0.1:" + metricsPort.ToString(CultureInfo.InvariantCulture) + "/ready");
@@ -800,118 +1632,6 @@ namespace PrintAway.Tunnel
             catch
             {
                 return false;
-            }
-        }
-
-        // Replacing a quick tunnel changes its URL, so be patient: cloudflared reconnects dropped edge
-        // connections by itself, and a busy tunnel (large uploads) can answer slowly without being dead.
-        private void CheckCloudflareHealth(string url, int gen)
-        {
-            int edgeConnections;
-            bool edgeReady = ProbeCloudflaredReady(_metricsPort, out edgeConnections);
-            // The public check only counts once it has worked from this PC at least once: some networks
-            // block *.trycloudflare.com for the station while customers on mobile data reach it fine.
-            string err;
-            bool publicReady = ProbePublicTunnel(url, out err, 15000);
-            lock (_lock)
-            {
-                if (_disposed || _generation != gen || _liveTunnelUrl != url) return;
-                if (edgeReady)
-                {
-                    _edgeFailures = 0;
-                    _lastHealthOkUtc = DateTime.UtcNow;
-                    _healthStatus = "Live";
-                }
-                else
-                {
-                    _edgeFailures++;
-                    _healthStatus = "Reconnecting";
-                }
-                if (publicReady)
-                {
-                    _publicProbeEverOk = true;
-                    _publicFailures = 0;
-                }
-                else if (_publicProbeEverOk) _publicFailures++;
-
-                string why = null;
-                if (_edgeFailures >= CloudflareEdgeFailureLimit) why = "cloudflared has had no edge connection for 2 minutes";
-                else if (_publicFailures >= CloudflarePublicFailureLimit) why = "the public link stopped answering for 3 minutes (" + err + ")";
-                if (why == null) return;
-                Log("Watchdog: " + why + ". Restarting the Cloudflare tunnel...");
-                Start();
-            }
-        }
-
-        private void RunWatchdogCheck()
-        {
-            if (_disposed || Interlocked.CompareExchange(ref _probeInFlight, 1, 0) != 0) return;
-            try
-            {
-                int gen = Volatile.Read(ref _generation);
-                string tok, cust, mode;
-                ReadConfig(out tok, out cust, out mode);
-                string provider = _activeProviderName ?? "";
-
-                // On the slow localhost.run backup: go back to Cloudflare as soon as its cooldown ends.
-                if (mode != "openssh" && mode != "custom" && string.IsNullOrWhiteSpace(tok) &&
-                    provider.IndexOf("localhost.run", StringComparison.OrdinalIgnoreCase) >= 0 &&
-                    DateTime.UtcNow >= _cloudflareCooldownUntilUtc)
-                {
-                    Log("Retrying Cloudflare (localhost.run is only the slow backup)...");
-                    lock (_lock)
-                    {
-                        if (!_disposed && _generation == gen) Start();
-                    }
-                    return;
-                }
-
-                // 1. Verify local server is accepting requests before blaming tunnel
-                if (!ProbeLocalServer()) return;
-
-                string url = _liveTunnelUrl;
-                if (!IsValidPublicTunnelUrl(url))
-                {
-                    VerifyTunnelCandidate(gen);
-                    return;
-                }
-
-                if (_metricsPort > 0 && provider.IndexOf("Cloudflare", StringComparison.OrdinalIgnoreCase) >= 0)
-                {
-                    CheckCloudflareHealth(url, gen);
-                    return;
-                }
-
-                string err;
-                if (ProbePublicTunnel(url, out err))
-                {
-                    _lastHealthOkUtc = DateTime.UtcNow;
-                    _healthStatus = "Live";
-                    return;
-                }
-
-                // First failure -> wait 2.5s and re-confirm so momentary latency doesn't flap a healthy link
-                Thread.Sleep(2500);
-                if (ProbePublicTunnel(url, out err))
-                {
-                    _lastHealthOkUtc = DateTime.UtcNow;
-                    _healthStatus = "Live";
-                    return;
-                }
-
-                lock (_lock)
-                {
-                    if (_disposed || _generation != gen || _liveTunnelUrl != url) return;
-                    Log("Watchdog detected an unreachable tunnel (" + err + "). Recovering...");
-                    ClearTunnelUrl("Recovering");
-                    if (provider == "Custom Static Domain") QueueTunnelCandidate(url, gen);
-                    else Start();
-                }
-            }
-            catch { }
-            finally
-            {
-                Interlocked.Exchange(ref _probeInFlight, 0);
             }
         }
 
@@ -933,9 +1653,38 @@ namespace PrintAway.Tunnel
             }
         }
 
-        private bool ProbePublicTunnel(string baseUrl, out string error)
+        private void WaitForCloudflareDnsReady(string baseUrl, int gen, int maxWaitMs)
         {
-            return ProbePublicTunnel(baseUrl, out error, 6000);
+            Uri uri;
+            if (!Uri.TryCreate(baseUrl, UriKind.Absolute, out uri) || string.IsNullOrEmpty(uri.Host)) return;
+            DateTime deadline = DateTime.UtcNow.AddMilliseconds(maxWaitMs);
+            while (DateTime.UtcNow < deadline)
+            {
+                lock (_lock)
+                {
+                    if (_disposed || _generation != gen) return;
+                }
+                try
+                {
+                    var req = (HttpWebRequest)WebRequest.Create("https://cloudflare-dns.com/dns-query?name=" + Uri.EscapeDataString(uri.Host) + "&type=A");
+                    req.Method = "GET";
+                    req.Accept = "application/dns-json";
+                    req.Timeout = 3500;
+                    using (var resp = (HttpWebResponse)req.GetResponse())
+                    using (var sr = new StreamReader(resp.GetResponseStream(), Encoding.UTF8))
+                    {
+                        string json = sr.ReadToEnd();
+                        if (json.IndexOf("\"Status\":0", StringComparison.OrdinalIgnoreCase) >= 0 &&
+                            json.IndexOf("\"Answer\"", StringComparison.OrdinalIgnoreCase) >= 0)
+                        {
+                            Thread.Sleep(1500);
+                            return;
+                        }
+                    }
+                }
+                catch { return; }
+                Thread.Sleep(1500);
+            }
         }
 
         private bool ProbePublicTunnel(string baseUrl, out string error, int timeoutMs)
@@ -944,25 +1693,37 @@ namespace PrintAway.Tunnel
             try
             {
                 ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12 | SecurityProtocolType.Tls11 | SecurityProtocolType.Tls;
-                var req = (HttpWebRequest)WebRequest.Create(baseUrl.TrimEnd('/') + "/api/shop/status");
+                string endpoint = HasPublishableIdentity ? "/api/shop/status" : "/api/health";
+                var req = (HttpWebRequest)WebRequest.Create(baseUrl.TrimEnd('/') + endpoint);
                 req.Method = "GET";
                 req.AllowAutoRedirect = false;
                 req.Timeout = timeoutMs;
                 req.ReadWriteTimeout = timeoutMs;
-                req.UserAgent = "PrintAway-Watchdog/1.0";
+                req.UserAgent = "PrintAway-CloudflareWatchdog/2.0";
                 using (var resp = (HttpWebResponse)req.GetResponse())
-                using (var sr = new StreamReader(resp.GetResponseStream()))
+                using (var sr = new StreamReader(resp.GetResponseStream(), Encoding.UTF8))
                 {
-                    if (resp.StatusCode != HttpStatusCode.OK || !resp.ContentType.StartsWith("application/json", StringComparison.OrdinalIgnoreCase))
+                    if (resp.StatusCode != HttpStatusCode.OK ||
+                        string.IsNullOrEmpty(resp.ContentType) ||
+                        !resp.ContentType.StartsWith("application/json", StringComparison.OrdinalIgnoreCase))
                     {
-                        error = "HTTP " + (int)resp.StatusCode + " did not return station status";
+                        error = "HTTP " + (int)resp.StatusCode + " did not return JSON";
                         return false;
                     }
                     var body = new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(sr.ReadToEnd());
-                    object actualShopId;
-                    if (body != null && body.TryGetValue("shopId", out actualShopId) &&
-                        string.Equals(Convert.ToString(actualShopId), _shopId, StringComparison.OrdinalIgnoreCase)) return true;
-                    error = "public route returned a different shop ID";
+                    if (HasPublishableIdentity)
+                    {
+                        object actualShopId;
+                        if (body != null && body.TryGetValue("shopId", out actualShopId) &&
+                            string.Equals(Convert.ToString(actualShopId), _shopId, StringComparison.OrdinalIgnoreCase))
+                            return true;
+                        error = "public route returned a different shop ID";
+                        return false;
+                    }
+                    object okVal;
+                    if (body != null && body.TryGetValue("ok", out okVal) && okVal is bool && (bool)okVal)
+                        return true;
+                    error = "public /api/health returned unexpected response";
                     return false;
                 }
             }
@@ -985,6 +1746,37 @@ namespace PrintAway.Tunnel
             }
         }
 
+        private void TransitionStateLocked(TunnelState newState)
+        {
+            _state = newState;
+            FireStateChangedLocked();
+        }
+
+        private void FireStateChangedLocked()
+        {
+            var h = OnStateChanged;
+            if (h == null) return;
+            var snap = new TunnelStatusSnapshot
+            {
+                State = _state,
+                StateName = _state.ToString(),
+                DisplayStatus = FormatDisplayStatus(_state),
+                Mode = _currentMode,
+                ModeLabel = _modeLabel,
+                ProcessId = _processId,
+                PublicUrl = _publicUrl,
+                IsOnline = (_state == TunnelState.CONNECTED || _state == TunnelState.DEGRADED) && IsValidPublicTunnelUrl(_publicUrl),
+                LastSuccessfulHealthCheckUtc = _lastSuccessfulHealthCheckUtc,
+                LastFailureReason = _lastFailureReason,
+                RetryCount = _retryCount,
+                NextRetryUtc = _nextRetryUtc,
+                Generation = _generation,
+                ViaRelay = _quickViaRelay,
+                EdgeConnections = _lastEdgeConnections
+            };
+            ThreadPool.QueueUserWorkItem(_ => { try { h(snap); } catch { } });
+        }
+
         private void FireCaptured(string url)
         {
             Action<string> handler = OnTunnelUrlCaptured;
@@ -996,7 +1788,7 @@ namespace PrintAway.Tunnel
 
         private void Log(string message)
         {
-            AppendTunnelLog("[Manager] " + message);
+            AppendTunnelLog("[CF-Supervisor] " + message);
             Action<string> handler = OnStatusMessage;
             if (handler != null)
             {
@@ -1027,7 +1819,7 @@ namespace PrintAway.Tunnel
                 string shopId, topic, shopName;
                 lock (_lock)
                 {
-                    if (url != _liveTunnelUrl || !HasPublishableIdentity) return;
+                    if (url != _publicUrl || !HasPublishableIdentity) return;
                     shopId = _shopId;
                     shopName = _shopName;
                     topic = _registryTopic;
@@ -1038,7 +1830,6 @@ namespace PrintAway.Tunnel
 
         private void PublishVerifiedUrl(string cleanUrl, bool sendNtfy, string shopId, string shopName, string topic)
         {
-            // Broadcast to ntfy.sh Cloud Registry Topic (deduplicated).
             if (sendNtfy)
             {
                 try
@@ -1068,7 +1859,6 @@ namespace PrintAway.Tunnel
                 }
             }
 
-            // 3. Patch & auto-insert ONLY this shop's row in Supabase Cloud Control Plane (isolated per shop_id)
             try
             {
                 string sbUrl = PrintAway.SaaS.ControlPlane.Url;
@@ -1113,7 +1903,6 @@ namespace PrintAway.Tunnel
                     postReq.Method = "POST";
                     postReq.Headers.Add("apikey", sbKey);
                     postReq.Headers.Add("Authorization", "Bearer " + sbKey);
-                    // Plain insert (no merge): if another station owns this ID the insert fails instead of overwriting it.
                     postReq.Headers.Add("Prefer", "return=minimal");
                     postReq.ContentType = "application/json";
                     postReq.Timeout = 6000;
@@ -1153,30 +1942,39 @@ namespace PrintAway.Tunnel
             catch { }
         }
 
-        private void StopProcessOnly()
+        private void StopOwnedProcessOnlyLocked()
         {
-            if (_tunnelProcess != null)
+            if (_usingWindowsService)
             {
+                _tunnelProcess = null;
+                return;
+            }
+            var proc = _tunnelProcess;
+            _tunnelProcess = null;
+            if (proc != null)
+            {
+                try { proc.EnableRaisingEvents = false; } catch { }
                 try
                 {
-                    if (!_tunnelProcess.HasExited)
+                    if (!proc.HasExited)
                     {
-                        _tunnelProcess.Kill();
-                        _tunnelProcess.WaitForExit(2000);
+                        proc.Kill();
+                        proc.WaitForExit(1500);
                     }
                 }
                 catch { }
                 finally
                 {
-                    try { _tunnelProcess.Dispose(); } catch { }
-                    _tunnelProcess = null;
+                    try { proc.Dispose(); } catch { }
                 }
             }
         }
 
-        private void KillOwnedOrphanTunnelProcesses()
+        private void KillOrphanCloudflaredProcesses()
         {
-            // Verify the process start time as Windows can reuse a PID after a station crash.
+            int? svcPid;
+            TryDetectRunningCloudflaredService(out svcPid);
+
             try
             {
                 string pidFile = Path.Combine(_rootDir, "data", "tunnel.pids");
@@ -1191,12 +1989,13 @@ namespace PrintAway.Tunnel
                         long ticks;
                         if (entry.Length == 2 && int.TryParse(entry[0], out pid) && long.TryParse(entry[1], out ticks))
                         {
+                            if (svcPid.HasValue && pid == svcPid.Value) continue;
                             try
                             {
                                 using (var proc = Process.GetProcessById(pid))
                                 {
                                     string pname = proc.ProcessName.ToLowerInvariant();
-                                    if ((pname == "ssh" || pname == "cloudflared") && proc.StartTime.ToUniversalTime().Ticks == ticks)
+                                    if (pname == "cloudflared" && proc.StartTime.ToUniversalTime().Ticks == ticks)
                                         proc.Kill();
                                 }
                             }
@@ -1206,36 +2005,43 @@ namespace PrintAway.Tunnel
                 }
             }
             catch { }
-        }
 
-        public void Stop()
-        {
-            lock (_lock)
+            try
             {
-                Interlocked.Increment(ref _generation);
-                ClearTunnelUrl("Stopped");
-                if (_watchdogTimer != null)
+                foreach (var p in Process.GetProcessesByName("cloudflared"))
                 {
-                    _watchdogTimer.Dispose();
-                    _watchdogTimer = null;
+                    try
+                    {
+                        if (svcPid.HasValue && p.Id == svcPid.Value) continue;
+                        p.Kill();
+                    }
+                    catch { }
+                    finally
+                    {
+                        try { p.Dispose(); } catch { }
+                    }
                 }
-                if (_broadcastTimer != null)
-                {
-                    _broadcastTimer.Dispose();
-                    _broadcastTimer = null;
-                }
-                StopProcessOnly();
-                KillOwnedOrphanTunnelProcesses();
             }
+            catch { }
         }
 
         public void Dispose()
         {
-            if (!_disposed)
+            lock (_lock)
             {
+                if (_disposed) return;
                 _disposed = true;
-                Stop();
             }
+            Stop();
+            try
+            {
+                if (_eventsHooked)
+                {
+                    SystemEvents.PowerModeChanged -= OnPowerModeChanged;
+                    NetworkChange.NetworkAvailabilityChanged -= OnNetworkAvailabilityChanged;
+                }
+            }
+            catch { }
         }
     }
 }

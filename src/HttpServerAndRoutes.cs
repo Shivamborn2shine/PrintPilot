@@ -23,6 +23,7 @@ namespace PrintAway.Web
         private readonly int _port;
         private readonly SupabaseSyncClient _supabaseSync;
         private readonly bool _allowExternalTunnelRegistration;
+        private readonly PrintAway.Tunnel.TunnelManager _tunnel;
         private readonly JavaScriptSerializer _json;
         private readonly ConcurrentDictionary<string, List<long>> _rateLimitBuckets;
         private volatile bool _running;
@@ -34,7 +35,7 @@ namespace PrintAway.Web
         {
         }
 
-        public PrintAwayHttpServer(int port, PrintAwayRepository repo, LocalPrintWorker worker, string webRoot, SupabaseSyncClient supabaseSync, bool allowExternalTunnelRegistration = true)
+        public PrintAwayHttpServer(int port, PrintAwayRepository repo, LocalPrintWorker worker, string webRoot, SupabaseSyncClient supabaseSync, bool allowExternalTunnelRegistration = true, PrintAway.Tunnel.TunnelManager tunnel = null)
         {
             _port = port;
             _repo = repo;
@@ -42,6 +43,7 @@ namespace PrintAway.Web
             _webRoot = webRoot;
             _supabaseSync = supabaseSync;
             _allowExternalTunnelRegistration = allowExternalTunnelRegistration;
+            _tunnel = tunnel;
             _json = new JavaScriptSerializer { MaxJsonLength = 30 * 1024 * 1024 };
             _rateLimitBuckets = new ConcurrentDictionary<string, List<long>>();
 
@@ -172,14 +174,16 @@ namespace PrintAway.Web
                         return;
                     }
                     long uptimeSec = (long)Math.Max(0, (DateTime.UtcNow - _startedAtUtc).TotalSeconds);
-                    WriteJson(res, 200, new Dictionary<string, object>
+                    var healthPayload = new Dictionary<string, object>
                     {
                         { "ok", true },
                         { "port", _port },
                         { "uptimeSeconds", uptimeSec },
                         { "liveTunnelUrl", _repo.GetLiveTunnelUrl() ?? "" },
                         { "ts", DateTime.UtcNow.ToString("o", CultureInfo.InvariantCulture) }
-                    });
+                    };
+                    AppendTunnelSnapshotFields(healthPayload);
+                    WriteJson(res, 200, healthPayload);
                     return;
                 }
 
@@ -503,11 +507,7 @@ namespace PrintAway.Web
                         if (!string.IsNullOrWhiteSpace(tUrl))
                         {
                             string cleanUrl = tUrl.Trim().TrimEnd('/');
-                            if (cleanUrl.StartsWith("https://", StringComparison.OrdinalIgnoreCase) &&
-                                cleanUrl.IndexOf("api.trycloudflare.com", StringComparison.OrdinalIgnoreCase) < 0 &&
-                                cleanUrl.IndexOf("pkg.trycloudflare.com", StringComparison.OrdinalIgnoreCase) < 0 &&
-                                cleanUrl.IndexOf("update.trycloudflare.com", StringComparison.OrdinalIgnoreCase) < 0 &&
-                                cleanUrl.IndexOf("staging.trycloudflare.com", StringComparison.OrdinalIgnoreCase) < 0)
+                            if (PrintAway.Tunnel.TunnelManager.IsValidPublicTunnelUrl(cleanUrl))
                             {
                                 _repo.SetLiveTunnelUrl(cleanUrl);
                                 var handler = OnTunnelUrlRegistered;
@@ -517,20 +517,24 @@ namespace PrintAway.Web
                                 }
                             }
                         }
-                        WriteJson(res, 200, new Dictionary<string, object>
+                        var postTunnelPayload = new Dictionary<string, object>
                         {
                             { "ok", true },
                             { "liveTunnelUrl", _repo.GetLiveTunnelUrl() }
-                        });
+                        };
+                        AppendTunnelSnapshotFields(postTunnelPayload);
+                        WriteJson(res, 200, postTunnelPayload);
                         return;
                     }
                     else if (method == "GET")
                     {
-                        WriteJson(res, 200, new Dictionary<string, object>
+                        var getTunnelPayload = new Dictionary<string, object>
                         {
                             { "ok", true },
                             { "liveTunnelUrl", _repo.GetLiveTunnelUrl() }
-                        });
+                        };
+                        AppendTunnelSnapshotFields(getTunnelPayload);
+                        WriteJson(res, 200, getTunnelPayload);
                         return;
                     }
                 }
@@ -1601,12 +1605,22 @@ namespace PrintAway.Web
                 string filename = form.FileName ?? "document";
                 byte[] pdf = form.FileBytes;
                 string conversionError = null;
-                if (PdfAndPrinterEngine.IsOfficeDocExtension(filename))
-                    pdf = PdfAndPrinterEngine.ConvertDocumentToA4Pdf(filename, pdf, out conversionError);
-                else if (PdfAndPrinterEngine.IsImageExtension(filename))
-                    pdf = PdfAndPrinterEngine.ConvertImageToA4Pdf(pdf);
-                else if (PdfAndPrinterEngine.IsTextExtension(filename))
-                    pdf = PdfAndPrinterEngine.ConvertTextToA4Pdf(pdf);
+                bool alreadyPdf = PdfAndPrinterEngine.IsPdfBytes(pdf);
+                if (!alreadyPdf)
+                {
+                    if (PdfAndPrinterEngine.IsImageBytes(pdf) || PdfAndPrinterEngine.IsImageExtension(filename))
+                        pdf = PdfAndPrinterEngine.ConvertImageToA4Pdf(pdf);
+                    else if (PdfAndPrinterEngine.IsOfficeDocExtension(filename) || PdfAndPrinterEngine.IsRtfBytes(pdf) || PdfAndPrinterEngine.IsZipArchiveBytes(pdf))
+                        pdf = PdfAndPrinterEngine.ConvertDocumentToA4Pdf(filename, pdf, out conversionError);
+                    else if (PdfAndPrinterEngine.IsTextExtension(filename))
+                        pdf = PdfAndPrinterEngine.ConvertTextToA4Pdf(pdf);
+                }
+                if ((pdf == null || pdf.Length == 0) && !string.IsNullOrEmpty(conversionError))
+                {
+                    _repo.LogAudit(null, "station", "kiosk", "DOCUMENT_CONVERSION_FAILED", null, null, conversionError);
+                    WriteError(res, 400, "CONVERSION_FAILED", conversionError);
+                    return true;
+                }
                 var validation = PdfAndPrinterEngine.ValidatePdf(pdf);
                 if (!validation.IsValid)
                 {
@@ -1614,7 +1628,7 @@ namespace PrintAway.Web
                     WriteError(res, 400, "CONVERSION_FAILED", conversionError ?? validation.ErrorMessage);
                     return true;
                 }
-                bool converted = !filename.EndsWith(".pdf", StringComparison.OrdinalIgnoreCase);
+                bool converted = !alreadyPdf && !filename.EndsWith(".pdf", StringComparison.OrdinalIgnoreCase);
                 if (converted)
                 {
                     _repo.LogAudit(null, "station", "kiosk", "DOCUMENT_CONVERTED_TO_PDF", null, null,
@@ -3074,6 +3088,26 @@ namespace PrintAway.Web
                     return parsed;
             }
             return defaultVal;
+        }
+
+        private void AppendTunnelSnapshotFields(Dictionary<string, object> payload)
+        {
+            if (payload == null || _tunnel == null) return;
+            try
+            {
+                var snap = _tunnel.GetStatusSnapshot();
+                payload["tunnelOnline"] = snap.IsOnline;
+                payload["tunnelState"] = snap.StateName;
+                payload["tunnelDisplayStatus"] = snap.DisplayStatus;
+                payload["tunnelMode"] = snap.Mode;
+                payload["tunnelProvider"] = snap.ModeLabel;
+                payload["tunnelRetryCount"] = snap.RetryCount;
+                payload["tunnelNextRetryUtc"] = snap.NextRetryUtc.HasValue
+                    ? snap.NextRetryUtc.Value.ToString("o", CultureInfo.InvariantCulture)
+                    : null;
+                payload["tunnelLastFailure"] = snap.LastFailureReason;
+            }
+            catch { }
         }
 
         public void Dispose()

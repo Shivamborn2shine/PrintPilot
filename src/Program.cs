@@ -351,7 +351,7 @@ namespace PrintAway
                         Console.ResetColor();
                     }
 
-                    using (var server = new PrintAwayHttpServer(port, repo, worker, webRoot, supabaseSync, allowExternalTunnelRegistration: tunnel == null))
+                    using (var server = new PrintAwayHttpServer(port, repo, worker, webRoot, supabaseSync, allowExternalTunnelRegistration: tunnel == null, tunnel: tunnel))
                     {
                         server.Start();
                         if (tunnel != null) tunnel.Start();
