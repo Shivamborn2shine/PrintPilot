@@ -26,6 +26,7 @@ namespace PrintAway.Web
         private readonly PrintAway.Tunnel.TunnelManager _tunnel;
         private readonly JavaScriptSerializer _json;
         private readonly ConcurrentDictionary<string, List<long>> _rateLimitBuckets;
+        private readonly ConcurrentDictionary<string, object> _kioskOrderLocks = new ConcurrentDictionary<string, object>(StringComparer.OrdinalIgnoreCase);
         private volatile bool _running;
         private Thread _acceptThread;
         private DateTime _startedAtUtc = DateTime.UtcNow;
@@ -137,7 +138,7 @@ namespace PrintAway.Web
             string reqCorsHeaders = req.Headers["Access-Control-Request-Headers"];
             res.Headers["Access-Control-Allow-Headers"] = !string.IsNullOrWhiteSpace(reqCorsHeaders)
                 ? reqCorsHeaders
-                : "Content-Type, X-Admin-Session, X-CSRF-Token, X-Worker-Token, X-File-Name, X-PrintAway-Signature, Authorization, X-Pinggy-No-Screen";
+                : "Content-Type, X-Admin-Session, X-CSRF-Token, X-Worker-Token, X-File-Name, X-PrintAway-Signature, Authorization, X-Pinggy-No-Screen, X-Upload-Id, X-Chunk-Index, X-Total-Chunks, X-Idempotency-Key";
             if (!string.IsNullOrEmpty(req.Headers["Access-Control-Request-Private-Network"]))
             {
                 res.Headers["Access-Control-Allow-Private-Network"] = "true";
@@ -593,7 +594,16 @@ namespace PrintAway.Web
                     return;
                 }
 
-                // ScanDrop-Style Chunked Binary / FormData Upload (POST /api/uploads/chunk & POST /api/uploads/complete)
+                // ScanDrop-Style Resumable Chunk Status & Binary/FormData Upload (/api/uploads/status, /chunk, /complete)
+                if (method == "GET" && path == "/api/uploads/status")
+                {
+                    string uploadId = req.QueryString["uploadId"] ?? req.Headers["X-Upload-Id"] ?? "";
+                    var statusRes = _repo.GetChunkUploadStatus(uploadId);
+                    bool ok = statusRes != null && statusRes.ContainsKey("ok") && Convert.ToBoolean(statusRes["ok"], CultureInfo.InvariantCulture);
+                    WriteJson(res, ok ? 200 : 400, statusRes);
+                    return;
+                }
+
                 if (method == "POST" && path == "/api/uploads/chunk")
                 {
                     if (!CheckRateLimit("upload_chunk", 1200))
@@ -1877,7 +1887,7 @@ namespace PrintAway.Web
                 return true;
             }
 
-            // 4. Customer Kiosk Order Creation & Immediate Auto-Print into PrintAway SQLite + C# PrintWorker!
+            // 4. Customer Kiosk Order Creation (with ScanDrop pre-uploaded fileToken & client_request_id idempotency!)
             if (method == "POST" && (path == "/api/bridge/push-kiosk-order" || path == "/api/customer/kiosk-order" || path == "/api/customer/kiosk-store-order" || (path.StartsWith("/api/customer/kiosk/store/") && path.EndsWith("/order"))))
             {
                 string customerName = "Walk-in Kiosk Customer";
@@ -1890,6 +1900,8 @@ namespace PrintAway.Web
                 string paymentMode = "online";
                 string fileName = "Kiosk_Print_Document.pdf";
                 byte[] uploadedPdfBytes = null;
+                string uploadedFileToken = null;
+                string clientRequestId = req.Headers["X-Idempotency-Key"];
                 string pageRange = "all";
 
                 string ct = req.ContentType ?? "";
@@ -1906,7 +1918,7 @@ namespace PrintAway.Web
                     {
                         if (mp.FileCount > 1)
                         {
-                            WriteError(res, 400, "MULTIPLE_FILES_UNSUPPORTED", "Please submit one document per order.");
+                            WriteKioskError(res, 400, "MULTIPLE_FILES_UNSUPPORTED", "Please submit one document per order.");
                             return true;
                         }
                         if (mp.FileBytes != null && mp.FileBytes.Length > 0)
@@ -1915,6 +1927,12 @@ namespace PrintAway.Web
                             if (!string.IsNullOrWhiteSpace(mp.FileName)) fileName = mp.FileName;
                         }
                         string val;
+                        if (mp.Fields.TryGetValue("uploaded_file_token", out val) && !string.IsNullOrWhiteSpace(val)) uploadedFileToken = val.Trim();
+                        else if (mp.Fields.TryGetValue("file_token", out val) && !string.IsNullOrWhiteSpace(val)) uploadedFileToken = val.Trim();
+                        if (mp.Fields.TryGetValue("uploaded_file_name", out val) && !string.IsNullOrWhiteSpace(val)) fileName = val.Trim();
+                        else if (mp.Fields.TryGetValue("file_name", out val) && !string.IsNullOrWhiteSpace(val)) fileName = val.Trim();
+                        if (mp.Fields.TryGetValue("client_request_id", out val) && !string.IsNullOrWhiteSpace(val)) clientRequestId = val.Trim();
+
                         if (mp.Fields.TryGetValue("customer_name", out val) && !string.IsNullOrWhiteSpace(val)) customerName = val;
                         if ((mp.Fields.TryGetValue("customer_phone", out val) || mp.Fields.TryGetValue("customer_mobile", out val)) && !string.IsNullOrWhiteSpace(val)) customerPhone = val;
                         if (mp.Fields.TryGetValue("color_mode", out val) && !string.IsNullOrWhiteSpace(val)) colorMode = val;
@@ -1945,6 +1963,8 @@ namespace PrintAway.Web
                                     copies = Math.Max(1, GetInt(pj, "number_of_copies", copies));
                                     totalPages = Math.Max(1, GetInt(pj, "total_pages", totalPages));
                                     paymentMode = GetString(pj, "payment_method", paymentMode);
+                                    if (string.IsNullOrWhiteSpace(clientRequestId))
+                                        clientRequestId = GetString(pj, "client_request_id", clientRequestId);
                                 }
                             }
                             catch { }
@@ -1962,68 +1982,115 @@ namespace PrintAway.Web
                     sides = GetString(body, "sides", "double");
                     paperSize = GetString(body, "paper_size", "A4");
                     paymentMode = GetString(body, "payment_mode", GetString(body, "payment_method", "online"));
-                    fileName = GetString(body, "file_name", fileName);
+                    fileName = GetString(body, "file_name", GetString(body, "uploaded_file_name", fileName));
+                    uploadedFileToken = GetString(body, "uploaded_file_token", GetString(body, "file_token", uploadedFileToken));
+                    if (string.IsNullOrWhiteSpace(clientRequestId))
+                        clientRequestId = GetString(body, "client_request_id", clientRequestId);
                 }
 
-                if (uploadedPdfBytes == null || uploadedPdfBytes.Length == 0)
+                object reqLock = string.IsNullOrWhiteSpace(clientRequestId)
+                    ? new object()
+                    : _kioskOrderLocks.GetOrAdd(clientRequestId.Trim(), _ => new object());
+
+                lock (reqLock)
                 {
-                    WriteError(res, 400, "FILE_REQUIRED", "Please attach a document to print.");
+                    // Idempotency check: if a previous attempt created this order, return it immediately with zero duplicates
+                    if (!string.IsNullOrWhiteSpace(clientRequestId))
+                    {
+                        long existingId = _repo.FindOrderIdByClientRequestId(clientRequestId);
+                        if (existingId > 0)
+                        {
+                            var existingPayload = BuildKioskOrderResponse(existingId, paymentMode);
+                            if (existingPayload != null)
+                            {
+                                existingPayload["deduplicated"] = true;
+                                WriteJson(res, 200, existingPayload);
+                                return true;
+                            }
+                        }
+                    }
+
+                    bool isCounterCash = string.Equals(paymentMode, "counter", StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(paymentMode, "cash", StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(paymentMode, "pay_at_counter", StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(paymentMode, "cash_at_counter", StringComparison.OrdinalIgnoreCase);
+                    if (!isCounterCash)
+                    {
+                        WriteKioskError(res, 400, "PAYMENT_UNAVAILABLE", "Online payment is unavailable for kiosk orders. Please select payment at the counter.");
+                        return true;
+                    }
+
+                    string fileToken;
+                    int actualPages;
+                    if (!string.IsNullOrWhiteSpace(uploadedFileToken))
+                    {
+                        var existingFile = _repo.GetFileByToken(uploadedFileToken);
+                        if (existingFile == null)
+                        {
+                            WriteKioskError(res, 400, "FILE_NOT_FOUND", "Uploaded document session expired or not found. Please retry.");
+                            return true;
+                        }
+                        fileToken = uploadedFileToken;
+                        actualPages = existingFile.ContainsKey("page_count") && existingFile["page_count"] != null
+                            ? Convert.ToInt32(existingFile["page_count"], CultureInfo.InvariantCulture)
+                            : totalPages;
+                    }
+                    else
+                    {
+                        if (uploadedPdfBytes == null || uploadedPdfBytes.Length == 0)
+                        {
+                            WriteKioskError(res, 400, "FILE_REQUIRED", "Please attach a document to print.");
+                            return true;
+                        }
+                        string errCode, errMsg;
+                        var savedFile = _repo.SaveValidatedPdf(fileName, uploadedPdfBytes, out errCode, out errMsg);
+                        if (savedFile == null)
+                        {
+                            WriteKioskError(res, errCode == "SHOP_UNAVAILABLE" ? 503 : 400, errCode, errMsg);
+                            return true;
+                        }
+                        fileToken = Convert.ToString(savedFile["fileToken"]);
+                        actualPages = Convert.ToInt32(savedFile["pageCount"], CultureInfo.InvariantCulture);
+                    }
+
+                    string duplexMode = (sides == "double" || sides == "both" || sides == "TwoSidedLongEdge") ? "TwoSidedLongEdge" : "OneSided";
+                    string qErr;
+                    var quote = _repo.CreateServerQuote(fileToken, copies, duplexMode, pageRange, out qErr, colorMode == "color" ? "color" : "bw", paperSize, "auto", 1, true);
+                    string oErr = null;
+                    var createdOrder = quote != null
+                        ? _repo.CreateOrderAndPaymentIntent(Convert.ToString(quote["quoteToken"]), customerName, customerPhone, true, out oErr, null, "cash", clientRequestId)
+                        : null;
+                    if (createdOrder == null)
+                    {
+                        WriteKioskError(res, 400, "ORDER_FAILED", quote == null ? qErr : oErr);
+                        return true;
+                    }
+
+                    long orderId = Convert.ToInt64(createdOrder["orderId"], CultureInfo.InvariantCulture);
+                    var payload = BuildKioskOrderResponse(orderId, paymentMode, actualPages * copies);
+                    WriteJson(res, 201, payload);
                     return true;
                 }
+            }
 
-                bool isCounterCash = string.Equals(paymentMode, "counter", StringComparison.OrdinalIgnoreCase) || string.Equals(paymentMode, "cash", StringComparison.OrdinalIgnoreCase) || string.Equals(paymentMode, "pay_at_counter", StringComparison.OrdinalIgnoreCase);
-                if (!isCounterCash)
+            // 4b. Customer Kiosk Order Idempotency Lookup (MUST run before numeric /kiosk-order/<id> parser!)
+            if (method == "GET" && (path == "/api/customer/kiosk-order/lookup" || path == "/api/customer/kiosk-store-order/lookup"))
+            {
+                string requestId = (req.QueryString["request_id"] ?? req.QueryString["client_request_id"] ?? "").Trim();
+                long existingOrderId = _repo.FindOrderIdByClientRequestId(requestId);
+                if (existingOrderId <= 0)
                 {
-                    WriteError(res, 400, "PAYMENT_UNAVAILABLE", "Online payment is unavailable for kiosk orders. Please select payment at the counter.");
+                    WriteJson(res, 200, new Dictionary<string, object> { { "state", "not_found" } });
                     return true;
                 }
-                string errCode, errMsg;
-                var savedFile = _repo.SaveValidatedPdf(fileName, uploadedPdfBytes, out errCode, out errMsg);
-                if (savedFile == null)
+                var foundPayload = BuildKioskOrderResponse(existingOrderId);
+                if (foundPayload == null)
                 {
-                    WriteError(res, errCode == "SHOP_UNAVAILABLE" ? 503 : 400, errCode, errMsg);
+                    WriteJson(res, 200, new Dictionary<string, object> { { "state", "not_found" } });
                     return true;
                 }
-
-                string fileToken = savedFile != null ? Convert.ToString(savedFile["fileToken"]) : "";
-                int actualPages = savedFile != null ? Convert.ToInt32(savedFile["pageCount"], CultureInfo.InvariantCulture) : totalPages;
-                string duplexMode = (sides == "double" || sides == "both" || sides == "TwoSidedLongEdge") ? "TwoSidedLongEdge" : "OneSided";
-
-                string qErr;
-                var quote = _repo.CreateServerQuote(fileToken, copies, duplexMode, pageRange, out qErr, colorMode == "color" ? "color" : "bw", paperSize, "auto", 1, true);
-                string oErr = null;
-                var createdOrder = quote != null
-                    ? _repo.CreateOrderAndPaymentIntent(Convert.ToString(quote["quoteToken"]), customerName, customerPhone, true, out oErr, null, isCounterCash ? "cash" : "online")
-                    : null;
-                if (createdOrder == null)
-                {
-                    WriteError(res, 400, "ORDER_FAILED", quote == null ? qErr : oErr);
-                    return true;
-                }
-
-                long orderId = createdOrder != null ? Convert.ToInt64(createdOrder["orderId"], CultureInfo.InvariantCulture) : 9001;
-                string orderCode = createdOrder != null ? Convert.ToString(createdOrder["orderCode"]) : ("PA-" + orderId);
-                double totalInr = quote != null ? Convert.ToDouble(quote["totalAmountInr"], CultureInfo.InvariantCulture) : (actualPages * copies * 2.0);
-                int tokenNumber = (int)(100 + (orderId % 9000));
-
-
-                var desktopOrd = BuildOrderFromPrintAwayRow(orderId);
-                WriteJson(res, 201, new Dictionary<string, object>
-                {
-                    { "status", "success" },
-                    { "order_id", orderId },
-                    { "id", orderId },
-                    { "order_number", orderCode },
-                    { "token_number", tokenNumber },
-                    { "counter_pin", tokenNumber.ToString(CultureInfo.InvariantCulture) },
-                    { "counter_otp", tokenNumber.ToString(CultureInfo.InvariantCulture) },
-                    { "kiosk_token", "pa-kiosk-token-" + orderId },
-                    { "payment_method", paymentMode },
-                    { "payment_required", false },
-                    { "total_amount", totalInr.ToString("0.00", CultureInfo.InvariantCulture) },
-                    { "total_impressions", actualPages * copies },
-                    { "order", desktopOrd }
-                });
+                foundPayload["state"] = "found";
+                WriteJson(res, 200, foundPayload);
                 return true;
             }
 
@@ -3031,6 +3098,59 @@ namespace PrintAway.Web
             {
                 try { res.Abort(); } catch { }
             }
+        }
+
+        private void WriteKioskError(HttpListenerResponse res, int statusCode, string errorCode, string message)
+        {
+            try
+            {
+                WriteJson(res, statusCode, new Dictionary<string, object>
+                {
+                    { "error", message },
+                    { "errorCode", errorCode },
+                    { "message", message }
+                });
+            }
+            catch
+            {
+                try { res.Abort(); } catch { }
+            }
+        }
+
+        private Dictionary<string, object> BuildKioskOrderResponse(long orderId, string paymentModeOverride = null, int? impressionsOverride = null)
+        {
+            var desktopOrd = BuildOrderFromPrintAwayRow(orderId);
+            if (desktopOrd == null) return null;
+
+            int tokenNumber = (int)(100 + (orderId % 9000));
+            string orderNumber = Convert.ToString(desktopOrd["order_id"] ?? ("PA-" + orderId));
+            string totalAmount = Convert.ToString(desktopOrd["total_amount"] ?? "0.00");
+            string payMode = !string.IsNullOrWhiteSpace(paymentModeOverride)
+                ? paymentModeOverride
+                : (string.Equals(Convert.ToString(desktopOrd["payment_mode"]), "cash", StringComparison.OrdinalIgnoreCase) ? "pay_at_counter" : "online");
+
+            int impressions = impressionsOverride ?? 1;
+            if (!impressionsOverride.HasValue && desktopOrd.ContainsKey("telemetry") && desktopOrd["telemetry"] is Dictionary<string, object>)
+            {
+                impressions = Math.Max(1, GetInt((Dictionary<string, object>)desktopOrd["telemetry"], "total_pages", 1));
+            }
+
+            return new Dictionary<string, object>
+            {
+                { "status", "success" },
+                { "order_id", orderId },
+                { "id", orderId },
+                { "order_number", orderNumber },
+                { "token_number", tokenNumber },
+                { "counter_pin", tokenNumber.ToString(CultureInfo.InvariantCulture) },
+                { "counter_otp", tokenNumber.ToString(CultureInfo.InvariantCulture) },
+                { "kiosk_token", "pa-kiosk-token-" + orderId },
+                { "payment_method", payMode },
+                { "payment_required", false },
+                { "total_amount", totalAmount },
+                { "total_impressions", impressions },
+                { "order", desktopOrd }
+            };
         }
 
         private static string GetString(Dictionary<string, object> dict, string key, string defaultVal)

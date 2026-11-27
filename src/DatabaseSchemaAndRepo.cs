@@ -19,6 +19,9 @@ namespace PrintAway.Storage
         private readonly string _vaultDirectory;
         private readonly string _webhookSecret;
         private readonly string _workerSharedToken;
+        private readonly System.Collections.Concurrent.ConcurrentDictionary<string, Tuple<DateTime, Dictionary<string, object>>> _completedChunkUploads =
+            new System.Collections.Concurrent.ConcurrentDictionary<string, Tuple<DateTime, Dictionary<string, object>>>(StringComparer.OrdinalIgnoreCase);
+        private DateTime _lastChunkCleanupUtc = DateTime.MinValue;
 
         public PrintAwayRepository(SqliteDatabase db, string vaultDirectory, string webhookSecret, string workerSharedToken)
         {
@@ -473,6 +476,8 @@ CREATE TABLE IF NOT EXISTS audit_events (
             try { _db.ExecuteNonQuery("ALTER TABLE shops ADD COLUMN razorpay_key_id TEXT;"); } catch { }
             try { _db.ExecuteNonQuery("ALTER TABLE shops ADD COLUMN razorpay_key_secret TEXT;"); } catch { }
             try { _db.ExecuteNonQuery("ALTER TABLE shops ADD COLUMN razorpay_linked_account_id TEXT;"); } catch { }
+            try { _db.ExecuteNonQuery("ALTER TABLE orders ADD COLUMN client_request_id TEXT;"); } catch { }
+            try { _db.ExecuteNonQuery("CREATE INDEX IF NOT EXISTS idx_orders_client_request_id ON orders(client_request_id);"); } catch { }
 
             string now = UtcNowIso();
             long shopCount = _db.ExecuteScalarLong("SELECT COUNT(*) FROM shops;");
@@ -1092,7 +1097,8 @@ CREATE TABLE IF NOT EXISTS audit_events (
             bool consentAccepted,
             out string errorMsg,
             string targetQueueName = null,
-            string paymentMethod = "online")
+            string paymentMethod = "online",
+            string clientRequestId = null)
         {
             errorMsg = null;
             if (!consentAccepted)
@@ -1143,6 +1149,7 @@ CREATE TABLE IF NOT EXISTS audit_events (
             string gwProvider = isCashAtCounter ? "CASH_COUNTER" : "UPI_GATEWAY";
             string gwPayId = isCashAtCounter ? "CASH_AT_COUNTER" : null;
             string payRecordStatus = isCashAtCounter ? "cash_at_counter" : "created";
+            string safeReqId = string.IsNullOrWhiteSpace(clientRequestId) ? null : SanitizeText(clientRequestId.Trim(), 120);
 
             long orderId = 0;
             _db.RunInTransaction(() =>
@@ -1151,11 +1158,11 @@ CREATE TABLE IF NOT EXISTS audit_events (
                     @"INSERT INTO orders (
                         order_code, public_token, pickup_code, shop_id, file_id, quote_id,
                         customer_name, customer_phone, consent_accepted, state, payment_status,
-                        target_printer_id, target_queue_name, created_at_utc, updated_at_utc, shop_slug
+                        target_printer_id, target_queue_name, created_at_utc, updated_at_utc, shop_slug, client_request_id
                       ) VALUES (
                         @ocode, @ptoken, @pcode, 1, @fid, @qid,
                         @cname, @cphone, 1, @st, @pstat,
-                        1, @tqueue, @now, @now, @shop_slug
+                        1, @tqueue, @now, @now, @shop_slug, @creqid
                       );",
                     new Dictionary<string, object>
                     {
@@ -1170,7 +1177,8 @@ CREATE TABLE IF NOT EXISTS audit_events (
                         { "pstat", initialPayStatus },
                         { "tqueue", targetQueue },
                         { "now", now },
-                        { "shop_slug", activeShopSlug }
+                        { "shop_slug", activeShopSlug },
+                        { "creqid", (object)safeReqId ?? DBNull.Value }
                     });
 
                 _db.ExecuteInsert(
@@ -3256,9 +3264,126 @@ CREATE TABLE IF NOT EXISTS audit_events (
             return sb.ToString();
         }
 
+        public long FindOrderIdByClientRequestId(string clientRequestId)
+        {
+            if (string.IsNullOrWhiteSpace(clientRequestId)) return 0;
+            string safeReqId = SanitizeText(clientRequestId.Trim(), 120);
+            if (string.IsNullOrWhiteSpace(safeReqId)) return 0;
+            var row = _db.QuerySingle(
+                "SELECT id FROM orders WHERE client_request_id = @cid ORDER BY id DESC LIMIT 1;",
+                new Dictionary<string, object> { { "cid", safeReqId } });
+            if (row == null || !row.ContainsKey("id") || row["id"] == null) return 0;
+            return Convert.ToInt64(row["id"], CultureInfo.InvariantCulture);
+        }
+
+        public Dictionary<string, object> GetFileByToken(string fileToken)
+        {
+            if (string.IsNullOrWhiteSpace(fileToken)) return null;
+            return _db.QuerySingle(
+                "SELECT * FROM files WHERE file_token = @ft AND is_deleted = 0 LIMIT 1;",
+                new Dictionary<string, object> { { "ft", fileToken.Trim() } });
+        }
+
+        public Dictionary<string, object> GetChunkUploadStatus(string uploadId)
+        {
+            string safeId = SanitizeChunkUploadId(uploadId);
+            if (string.IsNullOrEmpty(safeId))
+            {
+                return new Dictionary<string, object>
+                {
+                    { "ok", false },
+                    { "errorCode", "INVALID_UPLOAD_ID" },
+                    { "message", "Invalid or empty uploadId." }
+                };
+            }
+
+            Tuple<DateTime, Dictionary<string, object>> cached;
+            if (_completedChunkUploads.TryGetValue(safeId, out cached))
+            {
+                if ((DateTime.UtcNow - cached.Item1).TotalMinutes < 30.0)
+                {
+                    return new Dictionary<string, object>
+                    {
+                        { "ok", true },
+                        { "uploadId", safeId },
+                        { "completed", true },
+                        { "receivedChunks", new int[0] },
+                        { "result", cached.Item2 }
+                    };
+                }
+                Tuple<DateTime, Dictionary<string, object>> removed;
+                _completedChunkUploads.TryRemove(safeId, out removed);
+            }
+
+            string uploadDir = Path.Combine(Path.Combine(_vaultDirectory, "_chunks"), safeId);
+            var received = new List<int>();
+            if (Directory.Exists(uploadDir))
+            {
+                foreach (string f in Directory.GetFiles(uploadDir, "chunk_*.part"))
+                {
+                    string name = Path.GetFileNameWithoutExtension(f);
+                    if (name != null && name.StartsWith("chunk_", StringComparison.OrdinalIgnoreCase))
+                    {
+                        int idx;
+                        if (int.TryParse(name.Substring(6), NumberStyles.Integer, CultureInfo.InvariantCulture, out idx) && idx >= 0)
+                        {
+                            received.Add(idx);
+                        }
+                    }
+                }
+                received.Sort();
+            }
+
+            return new Dictionary<string, object>
+            {
+                { "ok", true },
+                { "uploadId", safeId },
+                { "completed", false },
+                { "receivedChunks", received }
+            };
+        }
+
+        private void PruneStaleChunkArtifacts()
+        {
+            var now = DateTime.UtcNow;
+            if ((now - _lastChunkCleanupUtc).TotalMinutes < 15.0) return;
+            _lastChunkCleanupUtc = now;
+
+            try
+            {
+                foreach (var kv in _completedChunkUploads)
+                {
+                    if ((now - kv.Value.Item1).TotalMinutes >= 30.0)
+                    {
+                        Tuple<DateTime, Dictionary<string, object>> removed;
+                        _completedChunkUploads.TryRemove(kv.Key, out removed);
+                    }
+                }
+            }
+            catch { }
+
+            try
+            {
+                string chunkRoot = Path.Combine(_vaultDirectory, "_chunks");
+                if (!Directory.Exists(chunkRoot)) return;
+                foreach (string dir in Directory.GetDirectories(chunkRoot))
+                {
+                    try
+                    {
+                        if ((now - Directory.GetLastWriteTimeUtc(dir)).TotalHours >= 2.0)
+                        {
+                            Directory.Delete(dir, true);
+                        }
+                    }
+                    catch { }
+                }
+            }
+            catch { }
+        }
+
         /// <summary>
         /// Saves a single binary chunk to the local vault's temporary chunk staging folder
-        /// (ScanDrop-inspired chunked local transfer to prevent tunnel timeouts on large files).
+        /// (ScanDrop-inspired atomic resumable chunked local transfer to prevent tunnel timeouts on large files).
         /// </summary>
         public Dictionary<string, object> SaveUploadChunk(string uploadId, int chunkIndex, int totalChunks, byte[] chunkBytes, out string errorCode, out string errorMsg)
         {
@@ -3279,6 +3404,8 @@ CREATE TABLE IF NOT EXISTS audit_events (
                 return null;
             }
 
+            PruneStaleChunkArtifacts();
+
             string chunkRoot = Path.Combine(_vaultDirectory, "_chunks");
             string uploadDir = Path.Combine(chunkRoot, safeId);
             if (!Directory.Exists(uploadDir))
@@ -3287,7 +3414,10 @@ CREATE TABLE IF NOT EXISTS audit_events (
             }
 
             string partPath = Path.Combine(uploadDir, string.Format(CultureInfo.InvariantCulture, "chunk_{0:0000}.part", chunkIndex));
-            File.WriteAllBytes(partPath, chunkBytes);
+            string tmpPath = partPath + ".tmp." + Guid.NewGuid().ToString("N").Substring(0, 8);
+            File.WriteAllBytes(tmpPath, chunkBytes);
+            if (File.Exists(partPath)) File.Delete(partPath);
+            File.Move(tmpPath, partPath);
 
             return new Dictionary<string, object>
             {
@@ -3300,7 +3430,7 @@ CREATE TABLE IF NOT EXISTS audit_events (
         }
 
         /// <summary>
-        /// Reassembles uploaded binary chunks cleanly on local SSD and processes/validates the file once.
+        /// Reassembles uploaded binary chunks cleanly on local SSD and processes/validates the file once (idempotent by uploadId).
         /// </summary>
         public Dictionary<string, object> CompleteChunkedUpload(string uploadId, string originalFilename, int totalChunks, out string errorCode, out string errorMsg)
         {
@@ -3315,12 +3445,35 @@ CREATE TABLE IF NOT EXISTS audit_events (
                 return null;
             }
 
+            Tuple<DateTime, Dictionary<string, object>> cached;
+            if (_completedChunkUploads.TryGetValue(safeId, out cached))
+            {
+                if ((DateTime.UtcNow - cached.Item1).TotalMinutes < 30.0)
+                {
+                    return cached.Item2;
+                }
+                Tuple<DateTime, Dictionary<string, object>> removed;
+                _completedChunkUploads.TryRemove(safeId, out removed);
+            }
+
             string uploadDir = Path.Combine(Path.Combine(_vaultDirectory, "_chunks"), safeId);
             if (!Directory.Exists(uploadDir))
             {
                 errorCode = "UPLOAD_SESSION_MISSING";
                 errorMsg = "Chunk upload session not found or already finalized.";
                 return null;
+            }
+
+            // Validate all expected chunks exist BEFORE deleting staging directory so missing chunks can be retried cleanly
+            for (int i = 0; i < totalChunks; i++)
+            {
+                string partPath = Path.Combine(uploadDir, string.Format(CultureInfo.InvariantCulture, "chunk_{0:0000}.part", i));
+                if (!File.Exists(partPath))
+                {
+                    errorCode = "MISSING_CHUNK";
+                    errorMsg = string.Format(CultureInfo.InvariantCulture, "Missing upload chunk {0} of {1}. Please retry upload.", i + 1, totalChunks);
+                    return null;
+                }
             }
 
             byte[] combinedBytes;
@@ -3331,12 +3484,6 @@ CREATE TABLE IF NOT EXISTS audit_events (
                     for (int i = 0; i < totalChunks; i++)
                     {
                         string partPath = Path.Combine(uploadDir, string.Format(CultureInfo.InvariantCulture, "chunk_{0:0000}.part", i));
-                        if (!File.Exists(partPath))
-                        {
-                            errorCode = "MISSING_CHUNK";
-                            errorMsg = string.Format(CultureInfo.InvariantCulture, "Missing upload chunk {0} of {1}. Please retry upload.", i + 1, totalChunks);
-                            return null;
-                        }
                         byte[] partBytes = File.ReadAllBytes(partPath);
                         ms.Write(partBytes, 0, partBytes.Length);
                         if (ms.Length > 52L * 1024L * 1024L)
@@ -3354,7 +3501,12 @@ CREATE TABLE IF NOT EXISTS audit_events (
                 try { Directory.Delete(uploadDir, true); } catch { }
             }
 
-            return SaveValidatedPdf(originalFilename, combinedBytes, out errorCode, out errorMsg);
+            var saved = SaveValidatedPdf(originalFilename, combinedBytes, out errorCode, out errorMsg);
+            if (saved != null)
+            {
+                _completedChunkUploads[safeId] = Tuple.Create(DateTime.UtcNow, saved);
+            }
+            return saved;
         }
 
         public byte[] GetOrderPdfBytesForAdmin(long orderId, out string fileName, out string errorMsg)

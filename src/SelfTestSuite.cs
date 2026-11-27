@@ -2,8 +2,13 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
+using System.Net;
+using System.Net.Sockets;
+using System.Text;
+using System.Web.Script.Serialization;
 using PrintAway.Engine;
 using PrintAway.Storage;
+using PrintAway.Web;
 using PrintAway.Worker;
 
 namespace PrintAway
@@ -774,6 +779,156 @@ namespace PrintAway
                         dumpErr.IndexOf("raw PDF source code", StringComparison.OrdinalIgnoreCase) >= 0 &&
                         dumpErr.IndexOf("original .pdf", StringComparison.OrdinalIgnoreCase) >= 0,
                         "Corrupted raw-PDF-in-DOCX must fail fast with clear error, got: " + dumpErr);
+                });
+
+                runTest("T17: ScanDrop resumable chunked upload, idempotent complete, client_request_id deduplication & kiosk lookup", () =>
+                {
+                    // 1. Repository-level resumable chunk protocol (chunks preserved on MISSING_CHUNK + idempotent Complete)
+                    byte[] bigSample = PdfAndPrinterEngine.GenerateSamplePdfBytes(3, "ScanDrop Chunked Transfer Test");
+                    int c1End = bigSample.Length / 3;
+                    int c2End = (bigSample.Length * 2) / 3;
+                    byte[] ch0 = new byte[c1End];
+                    byte[] ch1 = new byte[c2End - c1End];
+                    byte[] ch2 = new byte[bigSample.Length - c2End];
+                    Buffer.BlockCopy(bigSample, 0, ch0, 0, ch0.Length);
+                    Buffer.BlockCopy(bigSample, c1End, ch1, 0, ch1.Length);
+                    Buffer.BlockCopy(bigSample, c2End, ch2, 0, ch2.Length);
+
+                    string uidRepo = "pa_repo_t17_" + PrintAwayRepository.GenerateRandomToken(6);
+                    string cErrCode, cErrMsg;
+                    Assert(repo.SaveUploadChunk(uidRepo, 0, 3, ch0, out cErrCode, out cErrMsg) != null, "Chunk 0 save: " + cErrMsg);
+                    Assert(repo.SaveUploadChunk(uidRepo, 1, 3, ch1, out cErrCode, out cErrMsg) != null, "Chunk 1 save: " + cErrMsg);
+
+                    var statusMid = repo.GetChunkUploadStatus(uidRepo);
+                    Assert(Convert.ToBoolean(statusMid["completed"]) == false, "Incomplete session must report completed=false");
+                    var recList = statusMid["receivedChunks"] as List<int>;
+                    Assert(recList != null && recList.Count == 2 && recList[0] == 0 && recList[1] == 1,
+                        "Status must list receivedChunks [0, 1]");
+
+                    var missingRes = repo.CompleteChunkedUpload(uidRepo, "chunk_test.pdf", 3, out cErrCode, out cErrMsg);
+                    Assert(missingRes == null && cErrCode == "MISSING_CHUNK", "Expected MISSING_CHUNK, got: " + cErrCode);
+                    var statusAfterMissing = repo.GetChunkUploadStatus(uidRepo);
+                    var preservedList = statusAfterMissing["receivedChunks"] as List<int>;
+                    Assert(preservedList != null && preservedList.Count == 2,
+                        "MISSING_CHUNK must preserve uploaded chunks so client can resume");
+
+                    // Idempotent re-upload of chunk 1 + final chunk 2
+                    Assert(repo.SaveUploadChunk(uidRepo, 1, 3, ch1, out cErrCode, out cErrMsg) != null, "Chunk 1 overwrite: " + cErrMsg);
+                    Assert(repo.SaveUploadChunk(uidRepo, 2, 3, ch2, out cErrCode, out cErrMsg) != null, "Chunk 2 save: " + cErrMsg);
+
+                    var complete1 = repo.CompleteChunkedUpload(uidRepo, "chunk_test.pdf", 3, out cErrCode, out cErrMsg);
+                    Assert(complete1 != null && !string.IsNullOrEmpty(Convert.ToString(complete1["fileToken"])),
+                        "CompleteChunkedUpload failed: " + cErrMsg);
+                    var complete2 = repo.CompleteChunkedUpload(uidRepo, "chunk_test.pdf", 3, out cErrCode, out cErrMsg);
+                    Assert(complete2 != null && Convert.ToString(complete2["fileToken"]) == Convert.ToString(complete1["fileToken"]),
+                        "Repeated CompleteChunkedUpload with same uploadId must return cached result idempotently");
+
+                    // 2. End-to-end HTTP test via PrintAwayHttpServer on ephemeral loopback port
+                    int freePort;
+                    var tcp = new TcpListener(IPAddress.Loopback, 0);
+                    tcp.Start();
+                    freePort = ((IPEndPoint)tcp.LocalEndpoint).Port;
+                    tcp.Stop();
+
+                    var json = new JavaScriptSerializer();
+                    string webRoot = Path.Combine(tempRoot, "web_t17");
+                    Directory.CreateDirectory(webRoot);
+                    using (var srv = new PrintAwayHttpServer(freePort, repo, worker, webRoot))
+                    {
+                        srv.Start();
+                        string baseUrl = "http://127.0.0.1:" + freePort;
+
+                        using (var wc = new WebClient())
+                        {
+                            // Unknown request_id lookup returns HTTP 200 with state=not_found (prevents 90s client loop!)
+                            string missJson = wc.DownloadString(baseUrl + "/api/customer/kiosk-order/lookup?request_id=unknown-req-t17");
+                            var missObj = json.Deserialize<Dictionary<string, object>>(missJson);
+                            Assert(Convert.ToString(missObj["state"]) == "not_found", "Unknown lookup must return state=not_found, got: " + missJson);
+                        }
+
+                        // Upload chunks over HTTP -> status -> complete
+                        string uidHttp = "pa_http_t17_" + PrintAwayRepository.GenerateRandomToken(6);
+                        byte[][] httpChunks = new[] { ch0, ch1, ch2 };
+                        for (int ci = 0; ci < httpChunks.Length; ci++)
+                        {
+                            using (var wc = new WebClient())
+                            {
+                                wc.Headers["Content-Type"] = "application/octet-stream";
+                                wc.Headers["X-Upload-Id"] = uidHttp;
+                                wc.Headers["X-Chunk-Index"] = ci.ToString(CultureInfo.InvariantCulture);
+                                wc.Headers["X-Total-Chunks"] = "3";
+                                byte[] respBytes = wc.UploadData(baseUrl + "/api/uploads/chunk", "POST", httpChunks[ci]);
+                                var chRes = json.Deserialize<Dictionary<string, object>>(Encoding.UTF8.GetString(respBytes));
+                                Assert(Convert.ToBoolean(chRes["ok"]), "HTTP chunk upload failed");
+                            }
+                        }
+
+                        string httpFileToken;
+                        using (var wc = new WebClient())
+                        {
+                            wc.Encoding = Encoding.UTF8;
+                            wc.Headers["Content-Type"] = "application/json";
+                            string compReq = json.Serialize(new Dictionary<string, object>
+                            {
+                                { "uploadId", uidHttp },
+                                { "fileName", "http_chunk_order.pdf" },
+                                { "totalChunks", 3 }
+                            });
+                            string compResp = wc.UploadString(baseUrl + "/api/uploads/complete", "POST", compReq);
+                            var compObj = json.Deserialize<Dictionary<string, object>>(compResp);
+                            httpFileToken = Convert.ToString(compObj["fileToken"]);
+                            Assert(!string.IsNullOrEmpty(httpFileToken), "HTTP /api/uploads/complete must return fileToken");
+                        }
+
+                        // Submit kiosk order using uploaded_file_token + client_request_id
+                        string clientReqId = "kiosk-req-t17-" + PrintAwayRepository.GenerateRandomToken(6);
+                        long countBefore = repo.Db.ExecuteScalarLong("SELECT COUNT(*) FROM orders;");
+                        long createdOrderId = 0;
+
+                        using (var wc = new WebClient())
+                        {
+                            wc.Encoding = Encoding.UTF8;
+                            wc.Headers["Content-Type"] = "application/json";
+                            string orderBody = json.Serialize(new Dictionary<string, object>
+                            {
+                                { "customer_name", "Chunked Kiosk Tester" },
+                                { "customer_mobile", "9876543210" },
+                                { "payment_method", "pay_at_counter" },
+                                { "color_mode", "bw" },
+                                { "sides", "double" },
+                                { "paper_size", "A4" },
+                                { "copies", 1 },
+                                { "uploaded_file_token", httpFileToken },
+                                { "uploaded_file_name", "http_chunk_order.pdf" },
+                                { "client_request_id", clientReqId }
+                            });
+                            string ordResp1 = wc.UploadString(baseUrl + "/api/customer/kiosk-order", "POST", orderBody);
+                            var ordObj1 = json.Deserialize<Dictionary<string, object>>(ordResp1);
+                            Assert(Convert.ToString(ordObj1["status"]) == "success", "Order 1 failed: " + ordResp1);
+                            createdOrderId = Convert.ToInt64(ordObj1["order_id"], CultureInfo.InvariantCulture);
+                            Assert(createdOrderId > 0, "Expected valid order_id");
+
+                            // Retry exact same submission with same client_request_id -> must deduplicate cleanly
+                            wc.Headers["Content-Type"] = "application/json";
+                            string ordResp2 = wc.UploadString(baseUrl + "/api/customer/kiosk-order", "POST", orderBody);
+                            var ordObj2 = json.Deserialize<Dictionary<string, object>>(ordResp2);
+                            Assert(Convert.ToInt64(ordObj2["order_id"], CultureInfo.InvariantCulture) == createdOrderId,
+                                "Duplicate client_request_id must return original order_id without creating a second order");
+                        }
+
+                        long countAfter = repo.Db.ExecuteScalarLong("SELECT COUNT(*) FROM orders;");
+                        Assert(countAfter == countBefore + 1, "Idempotent retry must create exactly 1 order, delta=" + (countAfter - countBefore));
+
+                        using (var wc = new WebClient())
+                        {
+                            string hitJson = wc.DownloadString(baseUrl + "/api/customer/kiosk-order/lookup?request_id=" + Uri.EscapeDataString(clientReqId));
+                            var hitObj = json.Deserialize<Dictionary<string, object>>(hitJson);
+                            Assert(Convert.ToString(hitObj["state"]) == "found" &&
+                                Convert.ToInt64(hitObj["order_id"], CultureInfo.InvariantCulture) == createdOrderId &&
+                                !string.IsNullOrEmpty(Convert.ToString(hitObj["kiosk_token"])),
+                                "Lookup after order creation must return state=found with matching order_id, got: " + hitJson);
+                        }
+                    }
                 });
             }
 
